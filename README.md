@@ -2,9 +2,9 @@
 
 Central background worker for Solid Dataspace data connections.
 
-The worker runs independently from the browser. It reads Home Assistant
-connection settings from each participant's Solid Pod and writes selected entity
-snapshots back to the configured Pod document every five minutes.
+The worker runs independently from the browser. It reads Home Assistant and
+Custom API connection settings from each participant's Solid Pod and writes
+selected data snapshots back to the configured Pod document every five minutes.
 
 ## Runtime
 
