@@ -1,0 +1,104 @@
+import express from "express";
+import { config, syncIntervalMinutes } from "./config.js";
+import { WorkerDatabase } from "./db.js";
+import { SolidAuthManager } from "./solidAuth.js";
+import { SyncScheduler } from "./scheduler.js";
+
+const store = new WorkerDatabase();
+const authManager = new SolidAuthManager();
+const scheduler = new SyncScheduler({ store, authManager });
+
+const app = express();
+app.disable("x-powered-by");
+app.use(express.json({ limit: "256kb" }));
+
+function checkOrigin(req, res, next) {
+  if (!config.allowedOrigins.length) return next();
+  const origin = req.get("origin");
+  if (!origin || config.allowedOrigins.includes(origin)) return next();
+  return res.status(403).json({ error: "Origin is not allowed." });
+}
+
+app.use(checkOrigin);
+
+app.get("/health", (_req, res) => {
+  res.json({
+    ok: true,
+    service: "solid-data-connection-sync-worker",
+    syncIntervalMinutes,
+    authMode: config.authMode,
+    workerWebId: config.workerWebId,
+  });
+});
+
+app.post("/participants", (req, res) => {
+  const webId = String(req.body?.webId || "").trim();
+  const oidcIssuer = String(req.body?.oidcIssuer || "").trim();
+  if (!webId || !oidcIssuer) {
+    return res.status(400).json({ error: "webId and oidcIssuer are required." });
+  }
+
+  const participant = store.upsertParticipant({
+    webId,
+    oidcIssuer,
+    credentialId: req.body?.credentialId || "",
+    credentialSecret: req.body?.credentialSecret || "",
+    credentialResource: req.body?.credentialResource || "",
+    connectionsContainerUrl: req.body?.connectionsContainerUrl || "",
+    enabled: req.body?.enabled !== false,
+  });
+
+  return res.status(202).json({
+    ok: true,
+    webId: participant.webId,
+    syncIntervalMinutes,
+    status: store.getState(participant.webId),
+  });
+});
+
+app.get("/participants/status", (req, res) => {
+  const webId = String(req.query.webId || "").trim();
+  if (!webId) return res.status(400).json({ error: "webId is required." });
+
+  const participant = store.getParticipant(webId);
+  if (!participant) return res.status(404).json({ error: "Not registered." });
+
+  return res.json({
+    ok: true,
+    webId,
+    enabled: participant.enabled,
+    syncIntervalMinutes,
+    status: store.getState(webId),
+  });
+});
+
+app.post("/participants/sync", async (req, res) => {
+  const webId = String(req.body?.webId || req.query.webId || "").trim();
+  if (!webId) return res.status(400).json({ error: "webId is required." });
+
+  try {
+    const status = await scheduler.runOne(webId);
+    return res.json({ ok: true, webId, status });
+  } catch (error) {
+    return res.status(400).json({ error: error?.message || String(error) });
+  }
+});
+
+app.delete("/participants", (req, res) => {
+  const webId = String(req.body?.webId || req.query.webId || "").trim();
+  if (!webId) return res.status(400).json({ error: "webId is required." });
+
+  store.setParticipantEnabled(webId, false);
+  return res.json({ ok: true, webId, enabled: false });
+});
+
+app.listen(config.port, () => {
+  console.log(`solid-data-connection-sync-worker listening on ${config.port}`);
+  console.log(`sync tick: ${config.syncTickSeconds}s`);
+  scheduler.start();
+});
+
+process.on("SIGTERM", () => {
+  scheduler.stop();
+  process.exit(0);
+});
