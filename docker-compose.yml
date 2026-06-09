@@ -1,0 +1,35 @@
+services:
+  solid-data-connection-sync-worker:
+    build: .
+    image: solid-data-connection-sync-worker:local
+    restart: unless-stopped
+    ports:
+      - "${WORKER_HOST_PORT:-8080}:${PORT:-8080}"
+    env_file:
+      - ../solid-dataspace/.env
+    environment:
+      NPM_TOKEN: ""
+      PORT: ${PORT:-8080}
+      WORKER_DB_PATH: ${WORKER_DB_PATH:-/data/participants.sqlite}
+      WORKER_DB_SECRET: ${WORKER_DB_SECRET:-}
+      WORKER_SYNC_TICK_SECONDS: ${WORKER_SYNC_TICK_SECONDS:-600}
+      WORKER_REQUEST_TIMEOUT_MS: ${WORKER_REQUEST_TIMEOUT_MS:-20000}
+      WORKER_AUTH_MODE: ${WORKER_AUTH_MODE:-service}
+      WORKER_WEBID: ${WORKER_WEBID:-}
+      WORKER_OIDC_ISSUER: ${WORKER_OIDC_ISSUER:-}
+      WORKER_CLIENT_ID: ${WORKER_CLIENT_ID:-}
+      WORKER_CLIENT_SECRET: ${WORKER_CLIENT_SECRET:-}
+      WORKER_ALLOWED_ORIGINS: ${WORKER_ALLOWED_ORIGINS:-http://localhost,http://127.0.0.1}
+    networks:
+      solid-dataspace:
+        aliases:
+          - solid-data-connection-sync-worker
+    volumes:
+      - solid_data_connection_sync_worker_data:/data
+
+volumes:
+  solid_data_connection_sync_worker_data:
+
+networks:
+  solid-dataspace:
+    external: true

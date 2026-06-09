@@ -4,7 +4,7 @@ Central background worker for Solid Dataspace data connections.
 
 The worker runs independently from the browser. It reads Home Assistant and
 Custom API connection settings from each participant's Solid Pod and writes
-selected data snapshots back to the configured Pod document every five minutes.
+selected data snapshots back to the configured Pod document every ten minutes.
 
 ## Runtime
 
@@ -24,6 +24,19 @@ Assistant connection is saved.
 ```bash
 npm install
 npm start
+```
+
+## Docker Compose
+
+```bash
+docker compose up -d --build
+```
+
+Expose the worker API to the Solid Dataspace Manager with:
+
+```bash
+SOLID_SYNC_WORKER_API_URL=http://localhost:8080
+SOLID_SYNC_WORKER_WEBID=https://example.org/worker/profile/card#me
 ```
 
 Health endpoint:

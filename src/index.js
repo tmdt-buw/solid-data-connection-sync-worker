@@ -7,6 +7,7 @@ import { SyncScheduler } from "./scheduler.js";
 const store = new WorkerDatabase();
 const authManager = new SolidAuthManager();
 const scheduler = new SyncScheduler({ store, authManager });
+const registrationSyncTimers = new Map();
 
 const app = express();
 app.disable("x-powered-by");
@@ -47,6 +48,19 @@ app.post("/participants", (req, res) => {
     connectionsContainerUrl: req.body?.connectionsContainerUrl || "",
     enabled: req.body?.enabled !== false,
   });
+
+  const existingTimer = registrationSyncTimers.get(participant.webId);
+  if (existingTimer) clearTimeout(existingTimer);
+  const timer = setTimeout(() => {
+    registrationSyncTimers.delete(participant.webId);
+    scheduler.runOne(participant.webId).catch((error) => {
+      console.error(
+        `Registration sync failed for ${participant.webId}:`,
+        error
+      );
+    });
+  }, 1000);
+  registrationSyncTimers.set(participant.webId, timer);
 
   return res.status(202).json({
     ok: true,
