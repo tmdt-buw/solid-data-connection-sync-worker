@@ -21,6 +21,12 @@ import {
   setUrl,
 } from "@inrupt/solid-client";
 import { decryptManagerSecret } from "./secrets.js";
+import {
+  isStatisticsUrlWithinBase,
+  normalizeSafeStatisticsContainerUrl,
+  parseSafeStatisticsHttpUrl,
+  UnsafeStatisticsUrlError,
+} from "./statisticsUrlSafety.js";
 
 const SDM_NS = "https://w3id.org/solid-dataspace-manager#";
 const SDM_HOME_ASSISTANT_TYPE = `${SDM_NS}HomeAssistantConnection`;
@@ -53,6 +59,7 @@ const SDM_OBSERVED_AT = `${SDM_NS}observedAt`;
 const SDM_LAST_CHANGED = `${SDM_NS}lastChanged`;
 const SDM_LAST_UPDATED = `${SDM_NS}lastUpdated`;
 const RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const LDP_CONTAINS = "http://www.w3.org/ns/ldp#contains";
 const DCTERMS_MODIFIED = "http://purl.org/dc/terms/modified";
 const RDFS_LABEL = "http://www.w3.org/2000/01/rdf-schema#label";
 const SOSA_NS = "http://www.w3.org/ns/sosa/";
@@ -737,7 +744,95 @@ export async function saveHomeAssistantEntitySnapshots(
   return { documentUrl, count: cleanedEntities.length, observedAt };
 }
 
-export async function listRegistryMembers(containerUrl, fetch) {
-  const dataset = await getSolidDataset(containerUrl, { fetch });
-  return getContainedResourceUrlAll(dataset);
+export async function listRegistryMembers(
+  containerUrl,
+  fetch,
+  { onEntryError } = {}
+) {
+  const safeContainer = normalizeSafeStatisticsContainerUrl(containerUrl);
+  if (!safeContainer) throw new UnsafeStatisticsUrlError();
+  const safeContainerUrl = safeContainer.href;
+  const dataset = await getSolidDataset(safeContainerUrl, { fetch });
+  const members = new Set();
+  const reportEntryError = (code) => {
+    if (typeof onEntryError !== "function") return;
+    try {
+      onEntryError({ code });
+    } catch {
+      // Diagnostics must never change the backward-compatible member result.
+    }
+  };
+  const isSafeDirectEntry = (value) => {
+    let candidate;
+    try {
+      candidate = new URL(String(value || ""));
+    } catch {
+      return false;
+    }
+    if (
+      candidate.origin !== safeContainer.origin ||
+      candidate.username ||
+      candidate.password ||
+      candidate.search ||
+      candidate.hash ||
+      !candidate.pathname.startsWith(safeContainer.pathname)
+    ) {
+      return false;
+    }
+
+    // Registry entries are direct children. Their established slug embeds an
+    // encoded WebID (and therefore encoded `/` characters), so the generic
+    // statistics URL parser is intentionally too strict here. Decode only for
+    // traversal checks while keeping origin and container containment based on
+    // the URL's canonical, still-encoded pathname.
+    const relativePath = candidate.pathname.slice(safeContainer.pathname.length);
+    if (!relativePath || relativePath.includes("/")) return false;
+    let decoded = relativePath;
+    for (let pass = 0; pass < 8; pass += 1) {
+      let next;
+      try {
+        next = decodeURIComponent(decoded);
+      } catch {
+        return false;
+      }
+      if (next === decoded) break;
+      decoded = next;
+      if (pass === 7) return false;
+    }
+    if (decoded.includes("\\") || decoded.includes("\0")) return false;
+    return !decoded.split("/").some((segment) => segment === "." || segment === "..");
+  };
+  const containedResources = new Set(getContainedResourceUrlAll(dataset));
+  getThingAll(dataset, { acceptBlankNodes: true }).forEach((thing) => {
+    getUrlAll(thing, LDP_CONTAINS).forEach((url) => containedResources.add(url));
+  });
+  for (const resourceUrl of containedResources) {
+    if (resourceUrl.endsWith("/")) continue;
+    if (!isSafeDirectEntry(resourceUrl)) {
+      reportEntryError("registry-entry-unsafe-reference");
+      continue;
+    }
+    try {
+      const memberDataset = await getSolidDataset(resourceUrl, { fetch });
+      const memberThing =
+        getThing(memberDataset, `${resourceUrl}#it`) || getThingAll(memberDataset)[0];
+      const memberWebId = memberThing
+        ? getUrl(memberThing, "http://xmlns.com/foaf/0.1/member")
+        : "";
+      const safeMemberWebId = memberWebId
+        ? parseSafeStatisticsHttpUrl(memberWebId)
+        : null;
+      if (safeMemberWebId && !safeMemberWebId.search) {
+        members.add(memberWebId);
+      } else if (memberWebId) {
+        reportEntryError("registry-entry-unsafe-member");
+      } else {
+        reportEntryError("registry-entry-missing-member");
+      }
+    } catch {
+      // A malformed registry entry must not make the whole registry unavailable.
+      reportEntryError("registry-entry-unreadable");
+    }
+  }
+  return Array.from(members);
 }

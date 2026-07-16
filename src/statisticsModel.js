@@ -1,0 +1,577 @@
+import { createHash, createHmac } from "node:crypto";
+
+export const STATISTICS_SCHEMA_VERSION = 2;
+export const EVENT_TYPES = [
+  "dataset_download",
+  "dataset_access",
+  "semantic_model_download",
+];
+
+export const DATASET_QUALITY_FIELDS = [
+  "identifier",
+  "title",
+  "description",
+  "issued",
+  "modified",
+  "publisher",
+  "creator",
+  "contactPoint",
+  "accessRights",
+  "theme",
+  "distributionUrl",
+  "mediaType",
+];
+
+export const SERIES_QUALITY_FIELDS = [
+  "identifier",
+  "title",
+  "description",
+  "issued",
+  "modified",
+  "publisher",
+  "creator",
+  "contactPoint",
+  "theme",
+  "seriesMember",
+];
+
+const zeroByType = () => Object.fromEntries(EVENT_TYPES.map((type) => [type, 0]));
+
+export function monthInTimezone(value = new Date(), timezone = "Europe/Berlin") {
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: timezone,
+      year: "numeric",
+      month: "2-digit",
+    }).formatToParts(date);
+    const year = parts.find((part) => part.type === "year")?.value;
+    const month = parts.find((part) => part.type === "month")?.value;
+    return year && month ? `${year}-${month}` : "";
+  } catch {
+    return date.toISOString().slice(0, 7);
+  }
+}
+
+export function retainedMonths(currentMonth, count) {
+  const match = /^(\d{4})-(\d{2})$/.exec(currentMonth || "");
+  if (!match) return [];
+  const cursor = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, 1));
+  const months = [];
+  for (let offset = 0; offset < count; offset += 1) {
+    const value = new Date(
+      Date.UTC(cursor.getUTCFullYear(), cursor.getUTCMonth() - offset, 1)
+    );
+    months.push(value.toISOString().slice(0, 7));
+  }
+  return months.reverse();
+}
+
+export function pseudonymizeWebId(webId, secret, version = "v1") {
+  if (!webId || !secret) throw new Error("A WebID and HMAC secret are required.");
+  const digest = createHmac("sha256", secret).update(String(webId)).digest("hex");
+  return `${version}:${digest}`;
+}
+
+export function rate(numerator, denominator) {
+  if (!denominator) return 0;
+  return Number((numerator / denominator).toFixed(4));
+}
+
+export function qualitySummary(items, fields) {
+  const fieldStats = fields.map((key) => {
+    const filled = items.reduce(
+      (count, item) => count + (item?.fields?.[key] ? 1 : 0),
+      0
+    );
+    return { key, filled, total: items.length, rate: rate(filled, items.length) };
+  });
+  const filledFields = fieldStats.reduce((sum, field) => sum + field.filled, 0);
+  const totalFields = items.length * fields.length;
+  return {
+    score: rate(filledFields, totalFields),
+    filledFields,
+    totalFields,
+    fields: fieldStats,
+  };
+}
+
+export function catalogSummary(items = []) {
+  const datasets = items.filter((item) => item.kind !== "series");
+  const series = items.filter((item) => item.kind === "series");
+  const semanticModelCount = datasets.filter((item) => item.semanticModel).length;
+  return {
+    datasets: {
+      count: datasets.length,
+      semanticModelCount,
+      semanticModelRate: rate(semanticModelCount, datasets.length),
+      quality: qualitySummary(datasets, DATASET_QUALITY_FIELDS),
+    },
+    series: {
+      count: series.length,
+      quality: qualitySummary(series, SERIES_QUALITY_FIELDS),
+    },
+  };
+}
+
+export function emptyDownloadBucket() {
+  return {
+    total: 0,
+    byType: zeroByType(),
+    datasets: {},
+    byCatalogInstance: Object.create(null),
+  };
+}
+
+const sourceIdOf = (value, fallback = "legacy") =>
+  String(value || fallback).trim() || fallback;
+
+const canonicalEventId = (value) => String(value || "").trim().toLowerCase();
+
+const normalizeLocation = (value, fallbackSourceId = "legacy") => {
+  if (!value || typeof value !== "object") return null;
+  const url = String(value.url || "").trim();
+  if (!url) return null;
+  return {
+    sourceId: sourceIdOf(value.sourceId, fallbackSourceId),
+    url,
+  };
+};
+
+const uniqueLocations = (locations = []) => {
+  const seen = new Set();
+  return locations.filter((location) => {
+    if (!location) return false;
+    const key = `${location.sourceId}\u0000${location.url}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+};
+
+const datasetBuckets = (value) =>
+  value && typeof value === "object" && !Array.isArray(value) ? value : {};
+
+const normalizeByType = (value = {}) =>
+  Object.fromEntries(
+    EVENT_TYPES.map((type) => [type, Math.max(0, Number(value?.[type]) || 0)])
+  );
+
+const normalizeDatasets = (value) =>
+  Object.fromEntries(
+    Object.entries(datasetBuckets(value))
+      .map(([key, entry]) => {
+        if (!entry || typeof entry !== "object") return null;
+        const datasetUrl = String(entry.datasetUrl || key || "").trim();
+        if (!datasetUrl) return null;
+        return [
+          datasetUrl,
+          {
+            ...entry,
+            datasetUrl,
+            title: String(entry.title || "").trim(),
+            total: Math.max(0, Number(entry.total) || 0),
+            byType: normalizeByType(entry.byType),
+          },
+        ];
+      })
+      .filter(Boolean)
+  );
+
+const normalizeDownloadCounters = (value = {}) => ({
+  total: Math.max(0, Number(value.total) || 0),
+  byType: normalizeByType(value.byType),
+  datasets: normalizeDatasets(value.datasets),
+});
+
+const normalizeSourceBucket = (value, fallbackId, fallbackLabel = fallbackId) => {
+  const counters = normalizeDownloadCounters(value);
+  return {
+    id: sourceIdOf(value?.id, fallbackId),
+    label: String(value?.label || fallbackLabel || fallbackId).trim() || fallbackId,
+    ...counters,
+  };
+};
+
+const normalizeDownloadBucket = (
+  value,
+  { legacySourceId = "legacy", legacySourceLabel = "Legacy" } = {}
+) => {
+  const counters = normalizeDownloadCounters(value);
+  const normalized = {
+    ...counters,
+    byCatalogInstance: Object.create(null),
+  };
+  const rawSources = value?.byCatalogInstance;
+  const entries = Array.isArray(rawSources)
+    ? rawSources.map((entry) => [entry?.id, entry])
+    : Object.entries(
+        rawSources && typeof rawSources === "object" ? rawSources : {}
+      );
+  entries.forEach(([key, entry]) => {
+    if (!entry || typeof entry !== "object") return;
+    const id = sourceIdOf(entry.id, key);
+    normalized.byCatalogInstance[id] = normalizeSourceBucket(entry, id, id);
+  });
+  // Schema-v1 state had only global buckets. Attribute retained history to the
+  // legacy source so upgrading does not make historic per-instance totals vanish.
+  if (!entries.length && counters.total > 0) {
+    normalized.byCatalogInstance[legacySourceId] = normalizeSourceBucket(
+      counters,
+      legacySourceId,
+      legacySourceLabel
+    );
+  }
+  return normalized;
+};
+
+const syncLegacyLocationFields = (record) => {
+  const urls = Array.from(new Set((record.locations || []).map(({ url }) => url)));
+  record.url = urls[0] || "";
+  record.urls = urls;
+  return record;
+};
+
+export function normalizeDownloadState(
+  value,
+  { legacySourceId = "legacy", legacySourceLabel = "Legacy" } = {}
+) {
+  const state = value && typeof value === "object" ? value : {};
+  const rawMonths =
+    state.months && typeof state.months === "object" ? state.months : {};
+  const months = Object.fromEntries(
+    Object.entries(rawMonths).map(([month, bucket]) => [
+      month,
+      normalizeDownloadBucket(bucket, { legacySourceId, legacySourceLabel }),
+    ])
+  );
+  const rawProcessed =
+    state.processed && typeof state.processed === "object" ? state.processed : {};
+  const processed = Object.create(null);
+  Object.entries(rawProcessed).forEach(([eventId, record]) => {
+    if (!record || typeof record !== "object") return;
+    const normalizedEventId = canonicalEventId(eventId);
+    if (!normalizedEventId) return;
+    const fallbackSourceId = sourceIdOf(record.sourceId, legacySourceId);
+    const locations = uniqueLocations(
+      [
+        ...(Array.isArray(record.locations) ? record.locations : []),
+        ...[record.url, ...(Array.isArray(record.urls) ? record.urls : [])].map(
+          (url) => ({ sourceId: fallbackSourceId, url })
+        ),
+      ].map((location) => normalizeLocation(location, fallbackSourceId))
+    );
+    const normalizedRecord = syncLegacyLocationFields({
+      ...record,
+      sourceId: fallbackSourceId,
+      fingerprint: String(record.fingerprint || "").trim(),
+      locations,
+      conflictFingerprints: Array.from(
+        new Set(
+          (Array.isArray(record.conflictFingerprints)
+            ? record.conflictFingerprints
+            : []
+          )
+            .map((value) => String(value || "").trim())
+            .filter(Boolean)
+        )
+      ),
+    });
+    const existing = processed[normalizedEventId];
+    if (!existing) {
+      processed[normalizedEventId] = normalizedRecord;
+      return;
+    }
+    existing.locations = uniqueLocations([
+      ...(existing.locations || []),
+      ...(normalizedRecord.locations || []),
+    ]);
+    if (
+      existing.fingerprint &&
+      normalizedRecord.fingerprint &&
+      existing.fingerprint !== normalizedRecord.fingerprint
+    ) {
+      existing.conflictFingerprints = Array.from(
+        new Set([
+          ...(existing.conflictFingerprints || []),
+          ...(normalizedRecord.conflictFingerprints || []),
+          normalizedRecord.fingerprint,
+        ])
+      );
+    } else if (!existing.fingerprint) {
+      existing.fingerprint = normalizedRecord.fingerprint;
+    }
+    syncLegacyLocationFields(existing);
+  });
+  return {
+    months,
+    processed,
+  };
+}
+
+export function normalizeMalformedEventState(value, now = new Date()) {
+  const state = value && typeof value === "object" ? value : {};
+  const fallback = now instanceof Date ? now : new Date(now);
+  const fallbackIso = Number.isNaN(fallback.getTime())
+    ? new Date().toISOString()
+    : fallback.toISOString();
+  const normalized = {};
+  Object.entries(state).forEach(([resourceUrl, record]) => {
+    if (!resourceUrl || !record || typeof record !== "object") return;
+    const firstSeen = new Date(record.firstSeenAt || "");
+    normalized[resourceUrl] = {
+      firstSeenAt: Number.isNaN(firstSeen.getTime())
+        ? fallbackIso
+        : firstSeen.toISOString(),
+      sourceId: sourceIdOf(record.sourceId, "legacy"),
+    };
+  });
+  return normalized;
+}
+
+export function eventRetentionTime(firstSeenAt, lastModified) {
+  const modified = new Date(lastModified || "");
+  if (!Number.isNaN(modified.getTime())) return modified.getTime();
+  const firstSeen = new Date(firstSeenAt || "");
+  return Number.isNaN(firstSeen.getTime()) ? Number.NaN : firstSeen.getTime();
+}
+
+export function catalogEventFingerprint(event = {}) {
+  const occurredAt = new Date(event.occurredAt || "");
+  const payload = {
+    eventType: String(event.eventType || "").trim(),
+    datasetUrl: String(event.datasetUrl || "").trim(),
+    datasetTitle: String(event.datasetTitle || "").trim(),
+    registryContext: String(event.registryContext || "").trim(),
+    occurredAt: Number.isNaN(occurredAt.getTime())
+      ? String(event.occurredAt || "").trim()
+      : occurredAt.toISOString(),
+  };
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+const addLocation = (record, event) => {
+  const location = normalizeLocation({
+    sourceId: sourceIdOf(event.sourceId),
+    url: event.resourceDocumentUrl,
+  });
+  if (location) {
+    record.locations = uniqueLocations([...(record.locations || []), location]);
+  }
+  return syncLegacyLocationFields(record);
+};
+
+const incrementDataset = (bucket, event) => {
+  const datasetUrl = String(event.datasetUrl || "").trim();
+  if (!datasetUrl) return;
+  const dataset = bucket.datasets[datasetUrl] || {
+    datasetUrl,
+    title: "",
+    total: 0,
+    byType: zeroByType(),
+  };
+  dataset.byType = normalizeByType(dataset.byType);
+  dataset.title = String(event.datasetTitle || dataset.title || "").trim();
+  dataset.total += 1;
+  dataset.byType[event.eventType] += 1;
+  bucket.datasets[datasetUrl] = dataset;
+};
+
+const incrementBucket = (bucket, event) => {
+  bucket.byType = normalizeByType(bucket.byType);
+  bucket.datasets = datasetBuckets(bucket.datasets);
+  bucket.total = Math.max(0, Number(bucket.total) || 0) + 1;
+  bucket.byType[event.eventType] += 1;
+  incrementDataset(bucket, event);
+};
+
+export function recordDownloadEvent(downloadState, event, timezone) {
+  if (!EVENT_TYPES.includes(event?.eventType)) {
+    return { added: false, duplicate: false, conflict: false, fingerprint: "" };
+  }
+  const eventId = canonicalEventId(event?.eventId);
+  if (!eventId) {
+    return { added: false, duplicate: false, conflict: false, fingerprint: "" };
+  }
+  const fingerprint = catalogEventFingerprint(event);
+  const sourceId = sourceIdOf(event.sourceId);
+  const sourceLabel = String(event.sourceLabel || sourceId).trim() || sourceId;
+  const existing = downloadState.processed[eventId];
+  if (existing) {
+    addLocation(existing, event);
+    if (!existing.sourceId) existing.sourceId = sourceId;
+    if (!existing.fingerprint) existing.fingerprint = fingerprint;
+    const conflict = existing.fingerprint !== fingerprint;
+    if (conflict) {
+      existing.conflictFingerprints = Array.from(
+        new Set([...(existing.conflictFingerprints || []), fingerprint])
+      );
+    }
+    return { added: false, duplicate: true, conflict, fingerprint };
+  }
+  const month = monthInTimezone(event.occurredAt, timezone);
+  if (!month) {
+    return { added: false, duplicate: false, conflict: false, fingerprint };
+  }
+  const bucket = downloadState.months[month] || emptyDownloadBucket();
+  bucket.byCatalogInstance =
+    bucket.byCatalogInstance || Object.create(null);
+  incrementBucket(bucket, event);
+  const sourceBucket =
+    bucket.byCatalogInstance[sourceId] ||
+    normalizeSourceBucket({}, sourceId, sourceLabel);
+  sourceBucket.label = sourceLabel;
+  incrementBucket(sourceBucket, event);
+  bucket.byCatalogInstance[sourceId] = sourceBucket;
+  downloadState.months[month] = bucket;
+  const resourceDocumentUrl = String(event.resourceDocumentUrl || "").trim();
+  downloadState.processed[eventId] = syncLegacyLocationFields({
+    sourceId,
+    fingerprint,
+    conflictFingerprints: [],
+    locations: resourceDocumentUrl
+      ? [{ sourceId, url: resourceDocumentUrl }]
+      : [],
+    occurredAt: new Date(event.occurredAt).toISOString(),
+  });
+  return { added: true, duplicate: false, conflict: false, fingerprint };
+}
+
+export function addDownloadEvent(downloadState, event, timezone) {
+  return recordDownloadEvent(downloadState, event, timezone).added;
+}
+
+export function pruneDownloadState(downloadState, monthsToKeep, timezone = "UTC") {
+  const keep = new Set(monthsToKeep);
+  Object.keys(downloadState.months).forEach((month) => {
+    if (!keep.has(month)) delete downloadState.months[month];
+  });
+  Object.entries(downloadState.processed).forEach(([eventId, record]) => {
+    const hasRawResources = (record?.locations || []).some(({ url }) => url);
+    const month = monthInTimezone(record?.occurredAt, timezone);
+    // Keep an URL-free tombstone for as long as its aggregate month remains.
+    // This prevents a replayed UUID from incrementing a retained aggregate.
+    if (!hasRawResources && month && !keep.has(month)) {
+      delete downloadState.processed[eventId];
+    }
+  });
+}
+
+const mergeDownloadCounters = (target, value = {}) => {
+  target.total += Math.max(0, Number(value.total) || 0);
+  EVENT_TYPES.forEach((type) => {
+    target.byType[type] += Math.max(0, Number(value.byType?.[type]) || 0);
+  });
+  Object.entries(value.datasets || {}).forEach(([key, entry]) => {
+    if (!entry || typeof entry !== "object") return;
+    const datasetUrl = String(entry.datasetUrl || key || "").trim();
+    if (!datasetUrl) return;
+    const existing = target.datasets[datasetUrl] || {
+      datasetUrl,
+      title: "",
+      total: 0,
+      byType: zeroByType(),
+    };
+    existing.title = String(entry.title || existing.title || "").trim();
+    existing.total += Math.max(0, Number(entry.total) || 0);
+    EVENT_TYPES.forEach((type) => {
+      existing.byType[type] += Math.max(
+        0,
+        Number(entry.byType?.[type]) || 0
+      );
+    });
+    target.datasets[datasetUrl] = existing;
+  });
+};
+
+const snapshotDatasets = (datasets) =>
+  Object.values(datasets).sort(
+    (left, right) =>
+      right.total - left.total || left.datasetUrl.localeCompare(right.datasetUrl)
+  );
+
+export function downloadsSnapshot(downloadState, monthsToKeep, sources = []) {
+  const result = emptyDownloadBucket();
+  const monthly = [];
+  const sourceMetadata = new Map();
+  sources.forEach((source) => {
+    const id = sourceIdOf(source?.id, "");
+    if (!id || sourceMetadata.has(id)) return;
+    sourceMetadata.set(id, {
+      id,
+      label: String(source?.label || id).trim() || id,
+      legacy: Boolean(source?.legacy),
+    });
+  });
+  monthsToKeep.forEach((month) => {
+    const bucket = downloadState.months[month] || emptyDownloadBucket();
+    Object.entries(bucket.byCatalogInstance || {}).forEach(([key, entry]) => {
+      const id = sourceIdOf(entry?.id, key);
+      if (!sourceMetadata.has(id)) {
+        sourceMetadata.set(id, {
+          id,
+          label: String(entry?.label || id).trim() || id,
+          legacy: id === "legacy",
+        });
+      }
+    });
+  });
+  const sourceResults = new Map(
+    Array.from(sourceMetadata.values()).map(({ id, label, legacy }) => [
+      id,
+      { id, label, legacy, ...emptyDownloadBucket(), monthly: [] },
+    ])
+  );
+  for (const month of monthsToKeep) {
+    const bucket = downloadState.months[month] || emptyDownloadBucket();
+    const byType = { ...zeroByType(), ...(bucket.byType || {}) };
+    monthly.push({ month, total: bucket.total || 0, byType });
+    mergeDownloadCounters(result, bucket);
+    sourceResults.forEach((sourceResult, sourceId) => {
+      const sourceBucket = bucket.byCatalogInstance?.[sourceId];
+      const sourceByType = {
+        ...zeroByType(),
+        ...(sourceBucket?.byType || {}),
+      };
+      sourceResult.monthly.push({
+        month,
+        total: sourceBucket?.total || 0,
+        byType: sourceByType,
+      });
+      if (sourceBucket) mergeDownloadCounters(sourceResult, sourceBucket);
+    });
+  }
+  return {
+    total: result.total,
+    byType: result.byType,
+    datasets: snapshotDatasets(result.datasets),
+    monthly,
+    byCatalogInstance: Array.from(sourceResults.values())
+      .filter((source) => !source.legacy || source.total > 0)
+      .map(
+        ({ byCatalogInstance: _nested, datasets, legacy: _legacy, ...source }) => ({
+          ...source,
+          datasets: snapshotDatasets(datasets),
+        })
+      ),
+  };
+}
+
+export function safeErrorMessage(error, sensitiveValues = []) {
+  let message = String(error?.message || error || "Unknown error");
+  for (const value of sensitiveValues) {
+    if (!value) continue;
+    for (const candidate of [
+      String(value),
+      encodeURI(String(value)),
+      encodeURIComponent(String(value)),
+    ]) {
+      message = message.split(candidate).join("[redacted]");
+    }
+  }
+  if (sensitiveValues.some(Boolean)) {
+    message = message.replace(/https?:\/\/[^\s\])}'"]+/gi, "[redacted]");
+  }
+  return message.slice(0, 500);
+}

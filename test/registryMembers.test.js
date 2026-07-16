@@ -1,0 +1,117 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { listRegistryMembers } from "../src/solidConnections.js";
+
+test("registry statistics count unique foaf:member WebIDs instead of entry resources", async () => {
+  const container = "https://registry.example/project/";
+  const documents = new Map([
+    [
+      container,
+      `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+       <${container}> a ldp:BasicContainer ;
+         ldp:contains <${container}one.ttl>, <${container}duplicate.ttl>,
+           <${container}unsafe-member.ttl>, <${container}bad.ttl>,
+           <https://external.example.org/ssrf.ttl> .`,
+    ],
+    [
+      `${container}one.ttl`,
+      `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+       <#it> a foaf:Group ; foaf:member <https://pod.example/alice/profile#me> .`,
+    ],
+    [
+      `${container}duplicate.ttl`,
+      `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+       <#it> a foaf:Group ; foaf:member <https://pod.example/alice/profile#me> .`,
+    ],
+    [`${container}bad.ttl`, "this is not Turtle"],
+    [
+      `${container}unsafe-member.ttl`,
+      `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+       <#it> a foaf:Group ; foaf:member <https://127.0.0.1/profile#me> .`,
+    ],
+  ]);
+  const fetchedUrls = [];
+  const fetch = async (url) => {
+    fetchedUrls.push(String(url));
+    const body = documents.get(String(url));
+    const response = new Response(body || "", {
+      status: body === undefined ? 404 : 200,
+      headers: { "Content-Type": "text/turtle" },
+    });
+    Object.defineProperty(response, "url", { value: String(url) });
+    return response;
+  };
+  const diagnostics = [];
+  const members = await listRegistryMembers(container, fetch, {
+    onEntryError: (diagnostic) => diagnostics.push(diagnostic),
+  });
+  assert.deepEqual(members, ["https://pod.example/alice/profile#me"]);
+  assert.deepEqual(diagnostics, [
+    { code: "registry-entry-unsafe-member" },
+    { code: "registry-entry-unreadable" },
+    { code: "registry-entry-unsafe-reference" },
+  ]);
+  assert.equal(JSON.stringify(diagnostics).includes(container), false);
+  assert.equal(fetchedUrls.includes("https://external.example.org/ssrf.ttl"), false);
+});
+
+test("registry statistics accept the catalog's encoded WebID entry slugs", async () => {
+  const container = "https://registry.example/project/";
+  const entry = `${container}member-https%253A%2F%2Fpod.example%2Falice%2Fprofile%2Fcard%23me`;
+  const documents = new Map([
+    [
+      container,
+      `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+       <${container}> a ldp:BasicContainer ; ldp:contains <${entry}> .`,
+    ],
+    [
+      entry,
+      `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+       <#it> a foaf:Group ; foaf:member <https://pod.example/alice/profile#me> .`,
+    ],
+  ]);
+  const fetch = async (url) => {
+    const body = documents.get(String(url));
+    const response = new Response(body || "", {
+      status: body === undefined ? 404 : 200,
+      headers: { "Content-Type": "text/turtle" },
+    });
+    Object.defineProperty(response, "url", { value: String(url) });
+    return response;
+  };
+  const diagnostics = [];
+
+  assert.deepEqual(
+    await listRegistryMembers(container, fetch, {
+      onEntryError: (diagnostic) => diagnostics.push(diagnostic),
+    }),
+    ["https://pod.example/alice/profile#me"]
+  );
+  assert.deepEqual(diagnostics, []);
+});
+
+test("registry statistics still reject encoded traversal entry references", async () => {
+  const container = "https://registry.example/project/";
+  const traversal = `${container}%252e%252e%252fprivate.ttl`;
+  const fetch = async (url) => {
+    const body = String(url) === container
+      ? `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+         <${container}> a ldp:BasicContainer ; ldp:contains <${traversal}> .`
+      : "should not be fetched";
+    const response = new Response(body, {
+      status: 200,
+      headers: { "Content-Type": "text/turtle" },
+    });
+    Object.defineProperty(response, "url", { value: String(url) });
+    return response;
+  };
+  const diagnostics = [];
+
+  assert.deepEqual(
+    await listRegistryMembers(container, fetch, {
+      onEntryError: (diagnostic) => diagnostics.push(diagnostic),
+    }),
+    []
+  );
+  assert.deepEqual(diagnostics, [{ code: "registry-entry-unsafe-reference" }]);
+});

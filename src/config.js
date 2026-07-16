@@ -20,6 +20,145 @@ const listEnv = (name) =>
     .map((value) => value.trim())
     .filter(Boolean);
 
+const booleanEnv = (name, fallback = false) => {
+  const raw = String(process.env[name] ?? "").trim().toLowerCase();
+  if (!raw) return fallback;
+  if (["1", "true", "yes", "on"].includes(raw)) return true;
+  if (["0", "false", "no", "off"].includes(raw)) return false;
+  return fallback;
+};
+
+const jsonArrayEnv = (name) => {
+  const raw = String(process.env[name] || "").trim();
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+const STATISTICS_EVENT_SOURCE_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+export const isValidStatisticsEventSourceId = (value) =>
+  STATISTICS_EVENT_SOURCE_ID.test(String(value || "").trim());
+
+export const parseStatisticsEventSources = (rawValue) => {
+  const raw = String(rawValue || "").trim();
+  if (!raw) return { configured: false, valid: true, sources: [] };
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { configured: true, valid: false, sources: [] };
+  }
+  if (!Array.isArray(parsed)) {
+    return { configured: true, valid: false, sources: [] };
+  }
+  if (!parsed.length) {
+    return { configured: false, valid: true, sources: [] };
+  }
+  const sources = [];
+  const ids = new Set();
+  const urls = new Set();
+  for (const entry of parsed) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      return { configured: true, valid: false, sources: [] };
+    }
+    const id = String(entry.id || "").trim();
+    const label = String(entry.label || entry.id || "").trim();
+    const url = normalizeContainerUrl(entry.url);
+    if (
+      !isValidStatisticsEventSourceId(id) ||
+      id.toLowerCase() === "legacy" ||
+      !label ||
+      !url
+    ) {
+      return { configured: true, valid: false, sources: [] };
+    }
+    if (urls.has(url)) {
+      return { configured: true, valid: false, sources: [] };
+    }
+    if (ids.has(id)) {
+      return { configured: true, valid: false, sources: [] };
+    }
+    ids.add(id);
+    urls.add(url);
+    sources.push({ id, label, url });
+  }
+  return { configured: true, valid: true, sources };
+};
+
+const normalizeContainerUrl = (value) => {
+  try {
+    const url = new URL(String(value || "").trim());
+    if (!['http:', 'https:'].includes(url.protocol)) return "";
+    url.hash = "";
+    url.search = "";
+    return `${url.href.replace(/\/+$/, "")}/`;
+  } catch {
+    return "";
+  }
+};
+
+export const normalizeRelativeResourcePath = (value) => {
+  const raw = String(value || "").trim().replace(/\\/g, "/");
+  if (!raw || raw.startsWith("/") || raw.includes("?") || raw.includes("#")) {
+    return "";
+  }
+  const segments = raw.split("/");
+  if (segments.some((segment) => !segment)) return "";
+  for (const segment of segments) {
+    let decoded;
+    try {
+      decoded = decodeURIComponent(segment);
+    } catch {
+      return "";
+    }
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\")
+    ) {
+      return "";
+    }
+  }
+  try {
+    const probe = new URL(raw, "https://example.invalid/");
+    if (probe.origin !== "https://example.invalid" || probe.pathname.startsWith("//")) {
+      return "";
+    }
+  } catch {
+    return "";
+  }
+  return segments.join("/");
+};
+
+const statisticsRegistries = jsonArrayEnv("STATISTICS_REGISTRIES_JSON")
+  .map((entry, index) => {
+    const source = typeof entry === "string" ? { url: entry } : entry || {};
+    const url = normalizeContainerUrl(source.url);
+    if (!url) return null;
+    let fallbackId = `registry-${index + 1}`;
+    try {
+      fallbackId = new URL(url).pathname.split("/").filter(Boolean).pop() || fallbackId;
+    } catch {
+      // The URL was already validated above.
+    }
+    return {
+      id: String(source.id || fallbackId).trim(),
+      label: String(source.label || source.name || source.id || fallbackId).trim(),
+      url,
+    };
+  })
+  .filter(Boolean);
+
+const statisticsEventSources = parseStatisticsEventSources(
+  process.env.STATISTICS_EVENT_SOURCES_JSON
+);
+
 export const config = {
   port: integerEnv("PORT", 8080, { min: 1 }),
   dbPath: process.env.WORKER_DB_PATH || "/data/participants.sqlite",
@@ -37,6 +176,44 @@ export const config = {
     "SOLID_SYNC_WORKER_CLIENT_SECRET"
   ),
   allowedOrigins: listEnv("WORKER_ALLOWED_ORIGINS"),
+  statistics: {
+    enabled: booleanEnv("STATISTICS_ENABLED", false),
+    podBaseUrl: normalizeContainerUrl(process.env.STATISTICS_POD_BASE_URL),
+    adminWebIds: jsonArrayEnv("STATISTICS_ADMIN_WEBIDS_JSON")
+      .map((value) => String(value || "").trim())
+      .filter(Boolean),
+    hmacSecret: String(process.env.STATISTICS_HMAC_SECRET || ""),
+    hmacVersion: String(process.env.STATISTICS_HMAC_VERSION || "v1").trim() || "v1",
+    registries: statisticsRegistries,
+    eventSources: statisticsEventSources.sources,
+    eventSourcesConfigured: statisticsEventSources.configured,
+    eventSourcesConfigurationValid: statisticsEventSources.valid,
+    includeLegacyEventSource: booleanEnv(
+      "STATISTICS_INCLUDE_LEGACY_EVENT_SOURCE",
+      true
+    ),
+    refreshIntervalMinutes: integerEnv(
+      "STATISTICS_REFRESH_INTERVAL_MINUTES",
+      15,
+      { min: 1 }
+    ),
+    timezone: String(process.env.STATISTICS_TIMEZONE || "Europe/Berlin").trim(),
+    retentionMonths: integerEnv("STATISTICS_RETENTION_MONTHS", 24, { min: 1 }),
+    rawEventRetentionDays: integerEnv(
+      "STATISTICS_RAW_EVENT_RETENTION_DAYS",
+      90,
+      { min: 1 }
+    ),
+    requestTimeoutMs: integerEnv(
+      "STATISTICS_REQUEST_TIMEOUT_MS",
+      20000,
+      { min: 1000 }
+    ),
+    activityResourcePath: normalizeRelativeResourcePath(
+      process.env.STATISTICS_ACTIVITY_RESOURCE_PATH ||
+        "private/solid-dataspace/statistics/activity.ttl"
+    ),
+  },
 };
 
 export const syncIntervalMinutes = Math.max(

@@ -3,10 +3,15 @@ import { config, syncIntervalMinutes } from "./config.js";
 import { WorkerDatabase } from "./db.js";
 import { SolidAuthManager } from "./solidAuth.js";
 import { SyncScheduler } from "./scheduler.js";
+import {
+  StatisticsScheduler,
+  publicStatisticsHealth,
+} from "./statisticsScheduler.js";
 
 const store = new WorkerDatabase();
 const authManager = new SolidAuthManager();
 const scheduler = new SyncScheduler({ store, authManager });
+const statisticsScheduler = new StatisticsScheduler({ authManager });
 const registrationSyncTimers = new Map();
 
 const app = express();
@@ -29,6 +34,14 @@ app.get("/health", (_req, res) => {
     syncIntervalMinutes,
     authMode: config.authMode,
     workerWebId: config.workerWebId,
+  });
+});
+
+app.get("/statistics/health", (_req, res) => {
+  res.json({
+    service: "solid-dataspace-statistics",
+    refreshIntervalMinutes: config.statistics.refreshIntervalMinutes,
+    ...publicStatisticsHealth(statisticsScheduler.getHealth()),
   });
 });
 
@@ -110,9 +123,11 @@ app.listen(config.port, () => {
   console.log(`solid-data-connection-sync-worker listening on ${config.port}`);
   console.log(`sync tick: ${config.syncTickSeconds}s`);
   scheduler.start();
+  statisticsScheduler.start();
 });
 
 process.on("SIGTERM", () => {
   scheduler.stop();
+  statisticsScheduler.stop();
   process.exit(0);
 });

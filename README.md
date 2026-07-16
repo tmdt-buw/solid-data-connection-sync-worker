@@ -45,8 +45,104 @@ Health endpoint:
 GET /health
 ```
 
+Statistics health endpoint (contains no credentials, WebIDs, or Pod paths):
+
+```bash
+GET /statistics/health
+```
+
 Participant registration:
 
 ```bash
 POST /participants
 ```
+
+## Anonymous usage statistics
+
+The optional statistics scheduler reuses the worker's existing service identity.
+It never writes statistics into the participant SQLite database. Registry,
+activity, catalog-quality, and catalog-event aggregates are stored as JSON
+resources in a protected Solid Pod subtree.
+
+Enable it with:
+
+```bash
+STATISTICS_ENABLED=true
+STATISTICS_POD_BASE_URL=https://pod.example/statistics/
+STATISTICS_ADMIN_WEBIDS_JSON=["https://pod.example/profile/card#me"]
+STATISTICS_HMAC_SECRET=<at-least-32-random-bytes>
+STATISTICS_REGISTRIES_JSON=[{"id":"project","label":"Project","url":"https://pod.example/public/registry/"}]
+STATISTICS_EVENT_SOURCES_JSON=[{"id":"test","label":"Test","url":"https://pod.example/statistics/events/catalog-instances/test/downloads/"},{"id":"dace","label":"DACE","url":"https://pod.example/statistics/events/catalog-instances/dace/downloads/"}]
+STATISTICS_INCLUDE_LEGACY_EVENT_SOURCE=true
+STATISTICS_REFRESH_INTERVAL_MINUTES=15
+STATISTICS_TIMEZONE=Europe/Berlin
+STATISTICS_RETENTION_MONTHS=24
+STATISTICS_RAW_EVENT_RETENTION_DAYS=90
+STATISTICS_ACTIVITY_RESOURCE_PATH=private/solid-dataspace/statistics/activity.ttl
+```
+
+`STATISTICS_REGISTRIES_JSON` also accepts URL strings. The scheduler fails
+closed when enabled without a Pod URL, registry, admin, complete service
+credentials, or a 32-byte HMAC secret.
+
+`STATISTICS_EVENT_SOURCES_JSON` is an optional JSON array of catalog-instance
+event leaf containers. Every item requires a unique slug `id` (1-64 letters,
+digits, `.`, `_`, or `-`), a display `label`, and an HTTPS `url`. URLs must use
+the exact central-Pod layout
+`<STATISTICS_POD_BASE_URL>/events/catalog-instances/<id>/downloads/`; other
+origins, Pod subtrees, and ID/path mismatches are rejected. The worker creates
+all missing parent containers, creates the configured leaf, and reconciles its ACL:
+the worker WebID receives Read, Append, Write, and Control (including defaults),
+while `acl:AuthenticatedAgent` receives Append on the leaf only.
+
+For backwards compatibility, an absent source list reads
+`events/downloads/`. With an explicit list, that legacy source is included by
+default as well, so old catalog clients keep working during migration. Set
+`STATISTICS_INCLUDE_LEGACY_EVENT_SOURCE=false` only after all writers use their
+instance-specific container. The worker then removes authenticated append from
+an existing legacy leaf without recreating a missing one. An existing legacy
+leaf remains a read-only drain source so unprocessed events and retention state
+are not abandoned. Duplicate source IDs or URLs are rejected.
+
+The Pod layout is:
+
+```text
+statistics/
+  events/downloads/          # authenticated append, worker read/write
+  events/catalog-instances/
+    test/downloads/          # one authenticated-append leaf per catalog instance
+    dace/downloads/
+  snapshots/current.json     # configured admins read
+  snapshots/months/*.json    # aggregate-only history, no member IDs
+  state/aggregation.json     # worker only
+```
+
+Configured admins can read only the snapshots. Bootstrap uses temporary access
+that the Dataspace Manager removes when setup is complete. Raw events and
+aggregation state remain accessible only to the worker. ACLs are reconciled on
+every successful run, so removed admins lose their snapshot-read entries. Raw
+event resources are pruned after the configured raw retention period (90 days
+by default), but their URL-free event-ID tombstones remain until the matching
+aggregate month leaves the aggregate retention window (24 months by default).
+This keeps retained totals idempotent if an old event resource is replayed.
+Cleanup runs only after state and snapshots have been committed.
+
+Snapshot and aggregation state schema version 2 keeps the existing global
+`downloads.total`, `downloads.byType`, `downloads.datasets`, and
+`downloads.monthly` fields. It adds `downloads.byCatalogInstance`, an array of
+`{id,label,total,byType,datasets,monthly}` entries. Event IDs are deduplicated
+globally across all source containers. The aggregation state stores a SHA-256
+payload fingerprint, the primary `sourceId`, and all `{sourceId,url}` locations
+for every processed ID. Reusing an ID with different event payload is reported
+as a partial conflict and never increments a total twice.
+
+Schema-version-1 state is migrated while loading: historic global download
+buckets and raw-event URLs are attributed to the `legacy` source. Retention is
+source-aware. Raw or malformed resources are removed only when that exact
+source was listed successfully in the current run; an unavailable source is
+left untouched and does not stop aggregation of the other instances.
+
+Statistics service fetches accept HTTPS targets only, reject credentials,
+local/internal host names, and private or reserved IP literals, and do not
+follow redirects. Deployments should additionally enforce DNS resolution or an
+egress allowlist to protect against DNS rebinding at the network boundary.
