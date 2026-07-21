@@ -80,6 +80,30 @@ test("member discovery applies the configured relative activity path", async () 
   );
 });
 
+test("member discovery uses the statistics activity path by default", async () => {
+  const webId = "https://pod.example/alice/profile/card#me";
+  const profileUrl = webId.split("#")[0];
+  const turtle = `
+@prefix pim: <http://www.w3.org/ns/pim/space#> .
+<${webId}> pim:storage <https://storage.example.net/alice/> .
+`;
+  const fetch = async (url) => {
+    const response = new Response(String(url) === profileUrl ? turtle : "", {
+      status: String(url) === profileUrl ? 200 : 404,
+      headers: { "Content-Type": "text/turtle" },
+    });
+    Object.defineProperty(response, "url", { value: String(url) });
+    return response;
+  };
+
+  const resources = await discoverMemberResources(webId, fetch);
+
+  assert.equal(
+    resources.activityUrl,
+    "https://storage.example.net/alice/statistics/activity/activity.ttl"
+  );
+});
+
 test("member discovery rejects unsafe pim:storage before it can be used", async () => {
   const webId = "https://pod.example/alice/profile/card#me";
   const profileUrl = webId.split("#")[0];
@@ -160,7 +184,7 @@ test("catalog traversal ignores external and out-of-Pod references without fetch
 
 test("activity parser reads the manager heartbeat contract", async () => {
   const activityUrl =
-    "https://pod.example/private/solid-dataspace/statistics/activity.ttl";
+    "https://pod.example/statistics/activity/activity.ttl";
   const turtle = `
 @prefix stats: <https://w3id.org/solid-dataspace-manager/statistics#> .
 @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .

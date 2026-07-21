@@ -86,7 +86,7 @@ const dateValue = (thing, predicates) => {
 export async function discoverMemberResources(
   webId,
   fetch,
-  activityResourcePath = "private/solid-dataspace/statistics/activity.ttl"
+  activityResourcePath = "statistics/activity/activity.ttl"
 ) {
   const safeWebId = parseSafeStatisticsHttpUrl(webId);
   if (!safeWebId || safeWebId.search) throw new UnsafeStatisticsUrlError();

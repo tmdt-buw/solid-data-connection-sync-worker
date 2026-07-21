@@ -211,7 +211,7 @@ export const config = {
     ),
     activityResourcePath: normalizeRelativeResourcePath(
       process.env.STATISTICS_ACTIVITY_RESOURCE_PATH ||
-        "private/solid-dataspace/statistics/activity.ttl"
+        "statistics/activity/activity.ttl"
     ),
   },
 };

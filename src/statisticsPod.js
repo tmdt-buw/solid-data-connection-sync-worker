@@ -21,6 +21,7 @@ export const statisticsUrls = (baseUrl) => {
   const base = normalizeContainerUrl(baseUrl);
   return {
     base,
+    activity: `${base}activity/`,
     events: `${base}events/`,
     downloads: `${base}events/downloads/`,
     snapshots: `${base}snapshots/`,
@@ -54,12 +55,13 @@ export async function ensureStatisticsContainers(
   const urls = statisticsUrls(baseUrl);
   const containers = [
     urls.base,
+    urls.activity,
     urls.events,
     urls.snapshots,
     urls.months,
     urls.state,
   ];
-  if (includeLegacyDownloads) containers.splice(2, 0, urls.downloads);
+  if (includeLegacyDownloads) containers.splice(3, 0, urls.downloads);
   for (const url of containers) {
     await ensureContainer(url, fetch);
   }
@@ -183,9 +185,10 @@ const authorization = ({ id, agent, agentClass, target, modes, defaults = false 
 function containerAcl({
   target,
   workerWebId,
+  workerModes = ["Read", "Append", "Write", "Control"],
+  workerDefaults = true,
   admins = [],
-  adminRead = false,
-  adminControl = false,
+  adminModes = [],
   append = false,
 }) {
   let turtle = "@prefix acl: <http://www.w3.org/ns/auth/acl#> .\n\n";
@@ -193,8 +196,8 @@ function containerAcl({
     id: "worker",
     agent: workerWebId,
     target,
-    defaults: true,
-    modes: ["Read", "Append", "Write", "Control"],
+    defaults: workerDefaults,
+    modes: workerModes,
   });
   if (append) {
     turtle += authorization({
@@ -204,17 +207,14 @@ function containerAcl({
       modes: ["Append"],
     });
   }
-  if (adminRead || adminControl) {
+  if (adminModes.length) {
     admins.forEach((admin, index) => {
       turtle += authorization({
         id: `admin${index + 1}`,
         agent: admin,
         target,
         defaults: true,
-        modes: [
-          ...(adminRead ? ["Read"] : []),
-          ...(adminControl ? ["Control"] : []),
-        ],
+        modes: adminModes,
       });
     });
   }
@@ -254,6 +254,18 @@ export async function reconcileStatisticsAcl(
     containerAcl({ target: urls.base, workerWebId })
   );
   await putAcl(
+    urls.activity,
+    fetch,
+    containerAcl({
+      target: urls.activity,
+      workerWebId,
+      workerModes: ["Read", "Control"],
+      workerDefaults: false,
+      admins: validAdmins,
+      adminModes: ["Read", "Append", "Write", "Control"],
+    })
+  );
+  await putAcl(
     urls.events,
     fetch,
     containerAcl({ target: urls.events, workerWebId })
@@ -289,7 +301,7 @@ export async function reconcileStatisticsAcl(
       target: urls.snapshots,
       workerWebId,
       admins: validAdmins,
-      adminRead: true,
+      adminModes: ["Read"],
     })
   );
   await putAcl(
@@ -299,7 +311,7 @@ export async function reconcileStatisticsAcl(
       target: urls.months,
       workerWebId,
       admins: validAdmins,
-      adminRead: true,
+      adminModes: ["Read"],
     })
   );
   await putAcl(

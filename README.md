@@ -78,12 +78,16 @@ STATISTICS_REFRESH_INTERVAL_MINUTES=15
 STATISTICS_TIMEZONE=Europe/Berlin
 STATISTICS_RETENTION_MONTHS=24
 STATISTICS_RAW_EVENT_RETENTION_DAYS=90
-STATISTICS_ACTIVITY_RESOURCE_PATH=private/solid-dataspace/statistics/activity.ttl
+STATISTICS_ACTIVITY_RESOURCE_PATH=statistics/activity/activity.ttl
 ```
 
 `STATISTICS_REGISTRIES_JSON` also accepts URL strings. The scheduler fails
 closed when enabled without a Pod URL, registry, admin, complete service
 credentials, or a 32-byte HMAC secret.
+
+Activity reads use exactly `STATISTICS_ACTIVITY_RESOURCE_PATH`. The former
+`private/solid-dataspace/statistics/activity.ttl` resource is neither imported
+nor read automatically.
 
 `STATISTICS_EVENT_SOURCES_JSON` is an optional JSON array of catalog-instance
 event leaf containers. Every item requires a unique slug `id` (1-64 letters,
@@ -108,6 +112,7 @@ The Pod layout is:
 
 ```text
 statistics/
+  activity/activity.ttl      # Manager heartbeat branch
   events/downloads/          # authenticated append, worker read/write
   events/catalog-instances/
     test/downloads/          # one authenticated-append leaf per catalog instance
@@ -117,11 +122,11 @@ statistics/
   state/aggregation.json     # worker only
 ```
 
-Configured admins can read only the snapshots. Bootstrap uses temporary access
-that the Dataspace Manager removes when setup is complete. Raw events and
+Configured admins have full access only to the dedicated `activity/` branch and
+read access to snapshots. The `statistics/` root itself, raw events, and
 aggregation state remain accessible only to the worker. ACLs are reconciled on
-every successful run, so removed admins lose their snapshot-read entries. Raw
-event resources are pruned after the configured raw retention period (90 days
+every successful run, so removed admins lose their activity and snapshot
+access. Raw event resources are pruned after the configured raw retention period (90 days
 by default), but their URL-free event-ID tombstones remain until the matching
 aggregate month leaves the aggregate retention window (24 months by default).
 This keeps retained totals idempotent if an old event resource is replayed.
