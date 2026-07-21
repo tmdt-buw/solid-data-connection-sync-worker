@@ -73,6 +73,22 @@ const HOME_ASSISTANT_LEGACY_ID = "homeassistant";
 const CUSTOM_SECRET_PREFIX = "custom-connection";
 const DEFAULT_HOME_ASSISTANT_DATA_MODEL = "sdm-entity-snapshot";
 const SOLID_SYNC_JSON_DATA_MODEL = "solid-sync-json";
+const LEGACY_TMDT_SOLID_ORIGIN = "https://tmdt-solid-community-server.de";
+const CURRENT_TMDT_SOLID_HOST = "solid-community-server.tmdt.info";
+
+export function canonicalizeRegistryMemberWebId(value) {
+  const memberUrl = parseSafeStatisticsHttpUrl(value);
+  if (!memberUrl || memberUrl.search) return "";
+
+  if (memberUrl.origin === LEGACY_TMDT_SOLID_ORIGIN) {
+    memberUrl.hostname = CURRENT_TMDT_SOLID_HOST;
+    const migratedUrl = parseSafeStatisticsHttpUrl(memberUrl.href);
+    if (!migratedUrl || migratedUrl.search) return "";
+    return migratedUrl.href;
+  }
+
+  return memberUrl.href;
+}
 
 export function getPodRoot(webId) {
   const url = new URL(webId);
@@ -819,11 +835,11 @@ export async function listRegistryMembers(
       const memberWebId = memberThing
         ? getUrl(memberThing, "http://xmlns.com/foaf/0.1/member")
         : "";
-      const safeMemberWebId = memberWebId
-        ? parseSafeStatisticsHttpUrl(memberWebId)
-        : null;
-      if (safeMemberWebId && !safeMemberWebId.search) {
-        members.add(memberWebId);
+      const canonicalMemberWebId = memberWebId
+        ? canonicalizeRegistryMemberWebId(memberWebId)
+        : "";
+      if (canonicalMemberWebId) {
+        members.add(canonicalMemberWebId);
       } else if (memberWebId) {
         reportEntryError("registry-entry-unsafe-member");
       } else {

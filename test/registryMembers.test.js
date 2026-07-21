@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { listRegistryMembers } from "../src/solidConnections.js";
+import {
+  canonicalizeRegistryMemberWebId,
+  listRegistryMembers,
+} from "../src/solidConnections.js";
 
 test("registry statistics count unique foaf:member WebIDs instead of entry resources", async () => {
   const container = "https://registry.example/project/";
@@ -114,4 +117,66 @@ test("registry statistics still reject encoded traversal entry references", asyn
     []
   );
   assert.deepEqual(diagnostics, [{ code: "registry-entry-unsafe-reference" }]);
+});
+
+test("registry statistics deduplicate the exact legacy and current TMDT WebID", async () => {
+  const container = "https://registry.example/project/";
+  const legacyEntry = `${container}legacy.ttl`;
+  const currentEntry = `${container}current.ttl`;
+  const legacyWebId =
+    "https://tmdt-solid-community-server.de/solidtestpod/profile/card#me";
+  const currentWebId =
+    "https://solid-community-server.tmdt.info/solidtestpod/profile/card#me";
+  const documents = new Map([
+    [
+      container,
+      `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+       <${container}> a ldp:BasicContainer ;
+         ldp:contains <${legacyEntry}>, <${currentEntry}> .`,
+    ],
+    [
+      legacyEntry,
+      `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+       <#it> a foaf:Group ; foaf:member <${legacyWebId}> .`,
+    ],
+    [
+      currentEntry,
+      `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+       <#it> a foaf:Group ; foaf:member <${currentWebId}> .`,
+    ],
+  ]);
+  const fetch = async (url) => {
+    const body = documents.get(String(url));
+    const response = new Response(body || "", {
+      status: body === undefined ? 404 : 200,
+      headers: { "Content-Type": "text/turtle" },
+    });
+    Object.defineProperty(response, "url", { value: String(url) });
+    return response;
+  };
+
+  assert.deepEqual(await listRegistryMembers(container, fetch), [currentWebId]);
+});
+
+test("legacy WebID migration is restricted to the exact retired origin", () => {
+  assert.equal(
+    canonicalizeRegistryMemberWebId(
+      "https://tmdt-solid-community-server.de/alice/profile/card#me"
+    ),
+    "https://solid-community-server.tmdt.info/alice/profile/card#me"
+  );
+
+  for (const value of [
+    "https://sub.tmdt-solid-community-server.de/alice/profile/card#me",
+    "https://tmdt-solid-community-server.de.evil.example/alice/profile/card#me",
+    "https://tmdt-solid-community-server.de:8443/alice/profile/card#me",
+  ]) {
+    assert.equal(canonicalizeRegistryMemberWebId(value), value);
+  }
+  assert.equal(
+    canonicalizeRegistryMemberWebId(
+      "https://tmdt-solid-community-server.de/alice/profile/card?view=1#me"
+    ),
+    ""
+  );
 });
