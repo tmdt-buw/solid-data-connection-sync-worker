@@ -7,6 +7,7 @@ import {
   catalogSummary,
   downloadsSnapshot,
   eventRetentionTime,
+  isIngestibleCatalogEventType,
   normalizeDownloadState,
   normalizeMalformedEventState,
   pseudonymizeWebId,
@@ -15,6 +16,7 @@ import {
   recordDownloadEvent,
   retainedMonths,
   safeErrorMessage,
+  sanitizeStatisticsSnapshotDownloads,
 } from "../src/statisticsModel.js";
 
 test("WebIDs are represented by stable, versioned HMAC pseudonyms", () => {
@@ -27,7 +29,9 @@ test("WebIDs are represented by stable, versioned HMAC pseudonyms", () => {
   assert.notEqual(first, pseudonymizeWebId(webId, "y".repeat(32), "v7"));
 });
 
-test("download aggregation is idempotent and separates all event types", () => {
+test("download aggregation counts only downloads and tombstones retired access events", () => {
+  assert.equal(isIngestibleCatalogEventType("dataset_access"), true);
+  assert.equal(isIngestibleCatalogEventType("dataset_view"), false);
   const state = normalizeDownloadState({});
   const base = {
     datasetUrl: "https://data.example/dataset#it",
@@ -60,20 +64,38 @@ test("download aggregation is idempotent and separates all event types", () => {
     ),
     false
   );
-  addDownloadEvent(state, { ...base, eventId: "2", eventType: "dataset_access" }, "UTC");
+  assert.equal(
+    addDownloadEvent(
+      state,
+      {
+        ...base,
+        eventId: "2",
+        eventType: "dataset_access",
+        resourceDocumentUrl: "https://stats.example/events/access.ttl",
+      },
+      "UTC"
+    ),
+    false
+  );
   addDownloadEvent(
     state,
     { ...base, eventId: "3", eventType: "semantic_model_download" },
     "UTC"
   );
   const snapshot = downloadsSnapshot(state, ["2026-07"]);
-  assert.equal(snapshot.total, 3);
+  assert.equal(snapshot.total, 2);
   assert.deepEqual(snapshot.byType, {
     dataset_download: 1,
-    dataset_access: 1,
     semantic_model_download: 1,
   });
-  assert.equal(snapshot.datasets[0].total, 3);
+  assert.equal(snapshot.datasets[0].total, 2);
+  assert.deepEqual(state.processed["2"].locations, [
+    { sourceId: "legacy", url: "https://stats.example/events/access.ttl" },
+  ]);
+  assert.deepEqual(state.months["2026-07"].byType, {
+    dataset_download: 1,
+    semantic_model_download: 1,
+  });
   assert.deepEqual(state.processed["1"].urls, [
     "https://stats.example/events/one.ttl",
     "https://stats.example/events/duplicate.ttl",
@@ -126,8 +148,8 @@ test("download retention keeps an event tombstone until its aggregate month expi
   assert.equal(state.processed.old, undefined);
 });
 
-test("schema v2 globally deduplicates event IDs and records every source location", () => {
-  assert.equal(STATISTICS_SCHEMA_VERSION, 2);
+test("schema v3 globally deduplicates event IDs and records every source location", () => {
+  assert.equal(STATISTICS_SCHEMA_VERSION, 3);
   const state = normalizeDownloadState({});
   const event = {
     eventId: "123e4567-e89b-42d3-a456-426614174000",
@@ -269,6 +291,166 @@ test("schema-v1 download state migrates retained aggregates to Legacy", () => {
   const snapshot = downloadsSnapshot(migrated, ["2026-06"]);
   assert.equal(snapshot.byCatalogInstance[0].id, "legacy");
   assert.equal(snapshot.byCatalogInstance[0].total, 2);
+});
+
+test("schema-v2 state migration removes retired access counts and access-only datasets", () => {
+  const migrated = normalizeDownloadState({
+    months: {
+      "2026-07": {
+        total: 9,
+        byType: {
+          dataset_download: 2,
+          dataset_access: 6,
+          semantic_model_download: 1,
+        },
+        datasets: {
+          "https://data.example/kept#it": {
+            datasetUrl: "https://data.example/kept#it",
+            title: "Kept",
+            total: 4,
+            byType: {
+              dataset_download: 2,
+              dataset_access: 1,
+              semantic_model_download: 1,
+            },
+          },
+          "https://data.example/access-only#it": {
+            datasetUrl: "https://data.example/access-only#it",
+            title: "Access only",
+            total: 5,
+            byType: { dataset_access: 5 },
+          },
+        },
+        byCatalogInstance: {
+          test: {
+            id: "test",
+            label: "Test",
+            total: 9,
+            byType: {
+              dataset_download: 2,
+              dataset_access: 6,
+              semantic_model_download: 1,
+            },
+          },
+        },
+      },
+    },
+  });
+
+  const bucket = migrated.months["2026-07"];
+  assert.equal(bucket.total, 3);
+  assert.deepEqual(bucket.byType, {
+    dataset_download: 2,
+    semantic_model_download: 1,
+  });
+  assert.deepEqual(Object.keys(bucket.datasets), [
+    "https://data.example/kept#it",
+  ]);
+  assert.equal(bucket.datasets["https://data.example/kept#it"].total, 3);
+  assert.equal(bucket.byCatalogInstance.test.total, 3);
+
+  const snapshot = downloadsSnapshot(migrated, ["2026-07"]);
+  assert.equal(snapshot.total, 3);
+  assert.equal(snapshot.datasets.length, 1);
+  assert.equal("dataset_access" in snapshot.byType, false);
+  assert.equal("dataset_access" in snapshot.byCatalogInstance[0].byType, false);
+});
+
+test("snapshot generation strips retired fields from unnormalized buckets", () => {
+  const snapshot = downloadsSnapshot(
+    {
+      months: {
+        "2026-07": {
+          total: 3,
+          byType: { dataset_download: 1, dataset_access: 2 },
+          datasets: {
+            "https://data.example/access-only#it": {
+              datasetUrl: "https://data.example/access-only#it",
+              total: 2,
+              byType: { dataset_access: 2 },
+            },
+          },
+          byCatalogInstance: {
+            test: {
+              id: "test",
+              label: "Test",
+              total: 3,
+              byType: { dataset_download: 1, dataset_access: 2 },
+            },
+          },
+        },
+      },
+      processed: {},
+    },
+    ["2026-07"],
+    [{ id: "test", label: "Test" }]
+  );
+
+  assert.equal(snapshot.total, 1);
+  assert.equal(snapshot.monthly[0].total, 1);
+  assert.equal(snapshot.byCatalogInstance[0].total, 1);
+  assert.deepEqual(snapshot.datasets, []);
+  assert.equal(JSON.stringify(snapshot).includes("dataset_access"), false);
+});
+
+test("retained snapshot sanitization removes access clicks at every aggregate level", () => {
+  const legacyCounters = {
+    total: 8,
+    byType: {
+      dataset_download: 4,
+      dataset_access: 3,
+      semantic_model_download: 1,
+    },
+  };
+  const { snapshot, changed } = sanitizeStatisticsSnapshotDownloads({
+    schemaVersion: 2,
+    downloads: {
+      ...legacyCounters,
+      monthly: [{ month: "2026-06", ...legacyCounters }],
+      datasets: [
+        {
+          datasetUrl: "https://data.example/kept#it",
+          title: "Kept",
+          ...legacyCounters,
+        },
+        {
+          datasetUrl: "https://data.example/access-only#it",
+          title: "Access only",
+          total: 3,
+          byType: { dataset_access: 3 },
+        },
+      ],
+      byCatalogInstance: [
+        {
+          id: "test",
+          label: "Test",
+          ...legacyCounters,
+          datasets: [{
+            datasetUrl: "https://data.example/kept#it",
+            ...legacyCounters,
+          }],
+          monthly: [{ month: "2026-06", ...legacyCounters }],
+        },
+      ],
+    },
+  });
+
+  assert.equal(changed, true);
+  assert.equal(snapshot.schemaVersion, 3);
+  assert.equal(snapshot.downloads.total, 5);
+  assert.deepEqual(snapshot.downloads.byType, {
+    dataset_download: 4,
+    semantic_model_download: 1,
+  });
+  assert.equal(snapshot.downloads.monthly[0].total, 5);
+  assert.equal(snapshot.downloads.datasets.length, 1);
+  assert.equal(snapshot.downloads.datasets[0].total, 5);
+  assert.equal(snapshot.downloads.byCatalogInstance[0].total, 5);
+  assert.equal(snapshot.downloads.byCatalogInstance[0].monthly[0].total, 5);
+  assert.equal(
+    JSON.stringify(snapshot.downloads).includes("dataset_access"),
+    false
+  );
 });
 
 test("catalog quality uses 12 equal dataset fields and separate series fields", () => {

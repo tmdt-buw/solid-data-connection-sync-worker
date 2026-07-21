@@ -1,11 +1,11 @@
 import { createHash, createHmac } from "node:crypto";
 
-export const STATISTICS_SCHEMA_VERSION = 2;
+export const STATISTICS_SCHEMA_VERSION = 3;
 export const EVENT_TYPES = [
   "dataset_download",
-  "dataset_access",
   "semantic_model_download",
 ];
+export const RETIRED_EVENT_TYPES = ["dataset_access"];
 
 export const DATASET_QUALITY_FIELDS = [
   "identifier",
@@ -36,6 +36,14 @@ export const SERIES_QUALITY_FIELDS = [
 ];
 
 const zeroByType = () => Object.fromEntries(EVENT_TYPES.map((type) => [type, 0]));
+const totalByType = (byType = {}) =>
+  EVENT_TYPES.reduce(
+    (total, type) => total + Math.max(0, Number(byType?.[type]) || 0),
+    0
+  );
+
+export const isIngestibleCatalogEventType = (value) =>
+  EVENT_TYPES.includes(value) || RETIRED_EVENT_TYPES.includes(value);
 
 export function monthInTimezone(value = new Date(), timezone = "Europe/Berlin") {
   const date = value instanceof Date ? value : new Date(value);
@@ -165,25 +173,31 @@ const normalizeDatasets = (value) =>
         if (!entry || typeof entry !== "object") return null;
         const datasetUrl = String(entry.datasetUrl || key || "").trim();
         if (!datasetUrl) return null;
+        const byType = normalizeByType(entry.byType);
+        const total = totalByType(byType);
+        if (!total) return null;
         return [
           datasetUrl,
           {
             ...entry,
             datasetUrl,
             title: String(entry.title || "").trim(),
-            total: Math.max(0, Number(entry.total) || 0),
-            byType: normalizeByType(entry.byType),
+            total,
+            byType,
           },
         ];
       })
       .filter(Boolean)
   );
 
-const normalizeDownloadCounters = (value = {}) => ({
-  total: Math.max(0, Number(value.total) || 0),
-  byType: normalizeByType(value.byType),
-  datasets: normalizeDatasets(value.datasets),
-});
+const normalizeDownloadCounters = (value = {}) => {
+  const byType = normalizeByType(value.byType);
+  return {
+    total: totalByType(byType),
+    byType,
+    datasets: normalizeDatasets(value.datasets),
+  };
+};
 
 const normalizeSourceBucket = (value, fallbackId, fallbackLabel = fallbackId) => {
   const counters = normalizeDownloadCounters(value);
@@ -387,9 +401,10 @@ const incrementBucket = (bucket, event) => {
 };
 
 export function recordDownloadEvent(downloadState, event, timezone) {
-  if (!EVENT_TYPES.includes(event?.eventType)) {
+  if (!isIngestibleCatalogEventType(event?.eventType)) {
     return { added: false, duplicate: false, conflict: false, fingerprint: "" };
   }
+  const retired = RETIRED_EVENT_TYPES.includes(event.eventType);
   const eventId = canonicalEventId(event?.eventId);
   if (!eventId) {
     return { added: false, duplicate: false, conflict: false, fingerprint: "" };
@@ -414,6 +429,26 @@ export function recordDownloadEvent(downloadState, event, timezone) {
   if (!month) {
     return { added: false, duplicate: false, conflict: false, fingerprint };
   }
+  const resourceDocumentUrl = String(event.resourceDocumentUrl || "").trim();
+  const processedRecord = syncLegacyLocationFields({
+    sourceId,
+    fingerprint,
+    conflictFingerprints: [],
+    locations: resourceDocumentUrl
+      ? [{ sourceId, url: resourceDocumentUrl }]
+      : [],
+    occurredAt: new Date(event.occurredAt).toISOString(),
+  });
+  if (retired) {
+    downloadState.processed[eventId] = processedRecord;
+    return {
+      added: false,
+      duplicate: false,
+      conflict: false,
+      fingerprint,
+      ignored: true,
+    };
+  }
   const bucket = downloadState.months[month] || emptyDownloadBucket();
   bucket.byCatalogInstance =
     bucket.byCatalogInstance || Object.create(null);
@@ -425,16 +460,7 @@ export function recordDownloadEvent(downloadState, event, timezone) {
   incrementBucket(sourceBucket, event);
   bucket.byCatalogInstance[sourceId] = sourceBucket;
   downloadState.months[month] = bucket;
-  const resourceDocumentUrl = String(event.resourceDocumentUrl || "").trim();
-  downloadState.processed[eventId] = syncLegacyLocationFields({
-    sourceId,
-    fingerprint,
-    conflictFingerprints: [],
-    locations: resourceDocumentUrl
-      ? [{ sourceId, url: resourceDocumentUrl }]
-      : [],
-    occurredAt: new Date(event.occurredAt).toISOString(),
-  });
+  downloadState.processed[eventId] = processedRecord;
   return { added: true, duplicate: false, conflict: false, fingerprint };
 }
 
@@ -459,14 +485,18 @@ export function pruneDownloadState(downloadState, monthsToKeep, timezone = "UTC"
 }
 
 const mergeDownloadCounters = (target, value = {}) => {
-  target.total += Math.max(0, Number(value.total) || 0);
+  const byType = normalizeByType(value.byType);
+  target.total += totalByType(byType);
   EVENT_TYPES.forEach((type) => {
-    target.byType[type] += Math.max(0, Number(value.byType?.[type]) || 0);
+    target.byType[type] += byType[type];
   });
   Object.entries(value.datasets || {}).forEach(([key, entry]) => {
     if (!entry || typeof entry !== "object") return;
     const datasetUrl = String(entry.datasetUrl || key || "").trim();
     if (!datasetUrl) return;
+    const entryByType = normalizeByType(entry.byType);
+    const entryTotal = totalByType(entryByType);
+    if (!entryTotal) return;
     const existing = target.datasets[datasetUrl] || {
       datasetUrl,
       title: "",
@@ -474,12 +504,9 @@ const mergeDownloadCounters = (target, value = {}) => {
       byType: zeroByType(),
     };
     existing.title = String(entry.title || existing.title || "").trim();
-    existing.total += Math.max(0, Number(entry.total) || 0);
+    existing.total += entryTotal;
     EVENT_TYPES.forEach((type) => {
-      existing.byType[type] += Math.max(
-        0,
-        Number(entry.byType?.[type]) || 0
-      );
+      existing.byType[type] += entryByType[type];
     });
     target.datasets[datasetUrl] = existing;
   });
@@ -490,6 +517,87 @@ const snapshotDatasets = (datasets) =>
     (left, right) =>
       right.total - left.total || left.datasetUrl.localeCompare(right.datasetUrl)
   );
+
+const sanitizeSnapshotDatasets = (value) => {
+  const entries = Array.isArray(value)
+    ? value
+    : Object.values(datasetBuckets(value));
+  return entries
+    .flatMap((entry) => {
+      if (!entry || typeof entry !== "object") return [];
+      const datasetUrl = String(entry.datasetUrl || "").trim();
+      if (!datasetUrl) return [];
+      const byType = normalizeByType(entry.byType);
+      const total = totalByType(byType);
+      if (!total) return [];
+      return [{
+        ...entry,
+        datasetUrl,
+        title: String(entry.title || "").trim(),
+        total,
+        byType,
+      }];
+    })
+    .sort(
+      (left, right) =>
+        right.total - left.total || left.datasetUrl.localeCompare(right.datasetUrl)
+    );
+};
+
+const sanitizeMonthlyCounters = (value = {}) => {
+  const byType = normalizeByType(value.byType);
+  return {
+    ...value,
+    total: totalByType(byType),
+    byType,
+  };
+};
+
+export function sanitizeDownloadsSnapshot(value = {}) {
+  const byType = normalizeByType(value.byType);
+  const rawSources = Array.isArray(value.byCatalogInstance)
+    ? value.byCatalogInstance
+    : Object.values(
+        value.byCatalogInstance && typeof value.byCatalogInstance === "object"
+          ? value.byCatalogInstance
+          : {}
+      );
+  return {
+    ...value,
+    total: totalByType(byType),
+    byType,
+    datasets: sanitizeSnapshotDatasets(value.datasets),
+    monthly: (Array.isArray(value.monthly) ? value.monthly : []).map(
+      sanitizeMonthlyCounters
+    ),
+    byCatalogInstance: rawSources.flatMap((source) => {
+      if (!source || typeof source !== "object") return [];
+      const sourceByType = normalizeByType(source.byType);
+      return [{
+        ...source,
+        total: totalByType(sourceByType),
+        byType: sourceByType,
+        datasets: sanitizeSnapshotDatasets(source.datasets),
+        monthly: (Array.isArray(source.monthly) ? source.monthly : []).map(
+          sanitizeMonthlyCounters
+        ),
+      }];
+    }),
+  };
+}
+
+export function sanitizeStatisticsSnapshotDownloads(value = {}) {
+  const snapshot = value && typeof value === "object" ? value : {};
+  const sanitized = {
+    ...snapshot,
+    schemaVersion: STATISTICS_SCHEMA_VERSION,
+    downloads: sanitizeDownloadsSnapshot(snapshot.downloads),
+  };
+  return {
+    snapshot: sanitized,
+    changed: JSON.stringify(sanitized) !== JSON.stringify(snapshot),
+  };
+}
 
 export function downloadsSnapshot(downloadState, monthsToKeep, sources = []) {
   const result = emptyDownloadBucket();
@@ -525,18 +633,15 @@ export function downloadsSnapshot(downloadState, monthsToKeep, sources = []) {
   );
   for (const month of monthsToKeep) {
     const bucket = downloadState.months[month] || emptyDownloadBucket();
-    const byType = { ...zeroByType(), ...(bucket.byType || {}) };
-    monthly.push({ month, total: bucket.total || 0, byType });
+    const byType = normalizeByType(bucket.byType);
+    monthly.push({ month, total: totalByType(byType), byType });
     mergeDownloadCounters(result, bucket);
     sourceResults.forEach((sourceResult, sourceId) => {
       const sourceBucket = bucket.byCatalogInstance?.[sourceId];
-      const sourceByType = {
-        ...zeroByType(),
-        ...(sourceBucket?.byType || {}),
-      };
+      const sourceByType = normalizeByType(sourceBucket?.byType);
       sourceResult.monthly.push({
         month,
-        total: sourceBucket?.total || 0,
+        total: totalByType(sourceByType),
         byType: sourceByType,
       });
       if (sourceBucket) mergeDownloadCounters(sourceResult, sourceBucket);

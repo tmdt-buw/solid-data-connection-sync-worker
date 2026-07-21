@@ -7,6 +7,7 @@ import {
   cleanupProcessedEventLocations,
   collectEventSourceListings,
   publicStatisticsHealth,
+  reconcileMonthlySnapshots,
   resolveStatisticsEventSources,
 } from "../src/statisticsScheduler.js";
 import { statisticsUrls } from "../src/statisticsPod.js";
@@ -53,6 +54,59 @@ test("retention failures become generic partial errors without resource URLs", (
   assert.equal(errors.length, 3);
   assert.ok(errors.every((error) => error.scope === "retention"));
   assert.equal(JSON.stringify(errors).includes("https://"), false);
+});
+
+test("retained monthly snapshots are sanitized and failures stay isolated", async () => {
+  const base = "https://pod.example/statistics/snapshots/months/";
+  const writes = [];
+  const removed = [];
+  const result = await reconcileMonthlySnapshots({
+    resourceUrls: [
+      `${base}2026-05.json`,
+      `${base}2026-06.json`,
+      `${base}2026-07.json`,
+      `${base}2026-08.json`,
+    ],
+    monthsToKeep: ["2026-06", "2026-07", "2026-08"],
+    currentMonth: "2026-08",
+    fetch: async () => {},
+    readSnapshot: async (url) => {
+      if (url.endsWith("2026-07.json")) throw new Error("unavailable");
+      return {
+        schemaVersion: 2,
+        downloads: {
+          total: 3,
+          byType: { dataset_download: 1, dataset_access: 2 },
+          datasets: [{
+            datasetUrl: "https://data.example/access-only#it",
+            total: 2,
+            byType: { dataset_access: 2 },
+          }],
+        },
+      };
+    },
+    writeSnapshot: async (url, _fetch, value) => writes.push({ url, value }),
+    removeResource: async (url) => removed.push(url),
+  });
+
+  assert.deepEqual(removed, [`${base}2026-05.json`]);
+  assert.equal(writes.length, 1);
+  assert.equal(writes[0].url, `${base}2026-06.json`);
+  assert.equal(writes[0].value.schemaVersion, 3);
+  assert.deepEqual(writes[0].value.downloads.byType, {
+    dataset_download: 1,
+    semantic_model_download: 0,
+  });
+  assert.equal(writes[0].value.downloads.total, 1);
+  assert.deepEqual(writes[0].value.downloads.datasets, []);
+  assert.deepEqual(result, { failures: 1 });
+  assert.deepEqual(buildCleanupPartialErrors({ monthlySnapshots: result.failures }), [
+    {
+      scope: "retention",
+      source: "monthly-snapshots",
+      message: "Monthly snapshot retention cleanup was incomplete.",
+    },
+  ]);
 });
 
 test("enabled statistics fail closed without exposing invalid configuration", () => {

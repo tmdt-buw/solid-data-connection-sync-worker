@@ -132,17 +132,22 @@ aggregate month leaves the aggregate retention window (24 months by default).
 This keeps retained totals idempotent if an old event resource is replayed.
 Cleanup runs only after state and snapshots have been committed.
 
-Snapshot and aggregation state schema version 2 keeps the existing global
+Snapshot and aggregation state schema version 3 keeps the global
 `downloads.total`, `downloads.byType`, `downloads.datasets`, and
-`downloads.monthly` fields. It adds `downloads.byCatalogInstance`, an array of
+`downloads.monthly` fields plus `downloads.byCatalogInstance`, an array of
 `{id,label,total,byType,datasets,monthly}` entries. Event IDs are deduplicated
 globally across all source containers. The aggregation state stores a SHA-256
 payload fingerprint, the primary `sourceId`, and all `{sourceId,url}` locations
 for every processed ID. Reusing an ID with different event payload is reported
 as a partial conflict and never increments a total twice.
+Only `dataset_download` and `semantic_model_download` contribute to these
+counters. Retired `dataset_access` events are ignored without producing a
+partial error and retained only as URL-cleanup tombstones until normal raw-event
+retention removes their resources.
 
-Schema-version-1 state is migrated while loading: historic global download
-buckets and raw-event URLs are attributed to the `legacy` source. Retention is
+Older state is migrated while loading: historic global download buckets and
+raw-event URLs are attributed to the `legacy` source, and retired access-click
+counts are removed from totals at every aggregate level. Retention is
 source-aware. Raw or malformed resources are removed only when that exact
 source was listed successfully in the current run; an unavailable source is
 left untouched and does not stop aggregation of the other instances.

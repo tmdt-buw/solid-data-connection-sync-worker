@@ -5,11 +5,11 @@ import {
 } from "./config.js";
 import { listRegistryMembers } from "./solidConnections.js";
 import {
-  EVENT_TYPES,
   STATISTICS_SCHEMA_VERSION,
   catalogSummary,
   downloadsSnapshot,
   eventRetentionTime,
+  isIngestibleCatalogEventType,
   monthInTimezone,
   normalizeDownloadState,
   normalizeMalformedEventState,
@@ -19,6 +19,7 @@ import {
   recordDownloadEvent,
   retainedMonths,
   safeErrorMessage,
+  sanitizeStatisticsSnapshotDownloads,
 } from "./statisticsModel.js";
 import {
   deleteResource,
@@ -263,6 +264,43 @@ export function buildCleanupPartialErrors(failures = {}) {
   return definitions
     .filter(([key]) => Number(failures[key]) > 0)
     .map(([, source, message]) => ({ scope: "retention", source, message }));
+}
+
+export async function reconcileMonthlySnapshots({
+  resourceUrls = [],
+  monthsToKeep = [],
+  currentMonth = "",
+  fetch,
+  readSnapshot = readJson,
+  writeSnapshot = putJsonAtomic,
+  removeResource = deleteResource,
+} = {}) {
+  let failures = 0;
+  for (const resourceUrl of resourceUrls) {
+    const match = /\/(\d{4}-\d{2})\.json$/.exec(new URL(resourceUrl).pathname);
+    if (!match) continue;
+    const month = match[1];
+    if (!monthsToKeep.includes(month)) {
+      try {
+        await removeResource(resourceUrl, fetch);
+      } catch {
+        failures += 1;
+      }
+      continue;
+    }
+    if (month === currentMonth) continue;
+    try {
+      const existing = await readSnapshot(resourceUrl, fetch, null);
+      if (!existing) continue;
+      const sanitized = sanitizeStatisticsSnapshotDownloads(existing);
+      if (sanitized.changed) {
+        await writeSnapshot(resourceUrl, fetch, sanitized.snapshot);
+      }
+    } catch {
+      failures += 1;
+    }
+  }
+  return { failures };
 }
 
 const sanitizedActivity = (activity, now) => {
@@ -684,7 +722,7 @@ export class StatisticsScheduler {
       for (const resourceUrl of listing.resources) {
         try {
           const event = await loadCatalogEvent(resourceUrl, fetch);
-          if (!EVENT_TYPES.includes(event.eventType)) {
+          if (!isIngestibleCatalogEventType(event.eventType)) {
             throw new Error("Catalog eventType is not supported.");
           }
           if (new Date(event.occurredAt).getTime() > now.getTime() + 5 * 60 * 1000) {
@@ -893,16 +931,13 @@ export class StatisticsScheduler {
     }
     try {
       const monthlyResources = await listContainerResources(urls.months, fetch);
-      for (const resourceUrl of monthlyResources) {
-        const match = /\/(\d{4}-\d{2})\.json$/.exec(new URL(resourceUrl).pathname);
-        if (match && !monthsToKeep.includes(match[1])) {
-          try {
-            await deleteResource(resourceUrl, fetch);
-          } catch {
-            cleanupFailures.monthlySnapshots += 1;
-          }
-        }
-      }
+      const result = await reconcileMonthlySnapshots({
+        resourceUrls: monthlyResources,
+        monthsToKeep,
+        currentMonth,
+        fetch,
+      });
+      cleanupFailures.monthlySnapshots += result.failures;
     } catch {
       // Snapshot retention is best effort after the current snapshot was committed.
       cleanupFailures.monthlySnapshots += 1;
