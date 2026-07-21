@@ -145,6 +145,39 @@ counters. Retired `dataset_access` events are ignored without producing a
 partial error and retained only as URL-cleanup tombstones until normal raw-event
 retention removes their resources.
 
+### One-time removal of the former `statistics-local/` container
+
+The legacy container is deliberately never removed during normal worker startup.
+After deploying this worker version, use the already configured worker OIDC
+service identity to inspect the exact deletion plan first:
+
+```bash
+cd /srv/solid-data-connection-sync-worker
+docker compose exec solid-data-connection-sync-worker \
+  npm run statistics:cleanup-legacy
+```
+
+The command is a dry run by default. It refuses to operate unless
+`STATISTICS_POD_BASE_URL` is exactly
+`https://solid-community-server.tmdt.info/solidtestpod/statistics/`, recursively
+validates that every listed child is a direct descendant on the same origin,
+rejects redirects and never accepts a target argument. Review the complete
+bottom-up plan, then execute it with the exact legacy URL as confirmation:
+
+```bash
+docker compose exec solid-data-connection-sync-worker \
+  node scripts/cleanup-legacy-statistics.js \
+  --execute \
+  --confirm=https://solid-community-server.tmdt.info/solidtestpod/statistics-local/
+```
+
+The cleanup does not delete WebACL or ACP access-control resources directly.
+They are auxiliary resources and the Solid server removes them together with
+their controlled resource. An unexpected `.acl` or `.acr` entry aborts the
+operation before the first deletion. If a later deletion fails, correct the
+reported permission or concurrent-write problem and rerun the same command;
+already missing entries are handled idempotently.
+
 Older state is migrated while loading: historic global download buckets and
 raw-event URLs are attributed to the `legacy` source, and retired access-click
 counts are removed from totals at every aggregate level. Retention is
