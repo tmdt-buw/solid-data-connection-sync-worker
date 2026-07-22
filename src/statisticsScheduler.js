@@ -13,16 +13,21 @@ import {
   monthInTimezone,
   normalizeDownloadState,
   normalizeMalformedEventState,
+  normalizeSurveyState,
   pruneDownloadState,
+  pruneSurveyState,
   pseudonymizeWebId,
   rate,
   recordDownloadEvent,
+  recordSurveyEvent,
   retainedMonths,
   safeErrorMessage,
   sanitizeStatisticsSnapshotDownloads,
+  surveySnapshot,
 } from "./statisticsModel.js";
 import {
   deleteResource,
+  deriveSurveyEventSources,
   ensureEventSourceContainers,
   ensureStatisticsContainers,
   listContainerResources,
@@ -36,6 +41,7 @@ import {
   discoverMemberResources,
   loadActivity,
   loadCatalogEvent,
+  loadCatalogSurveyEvent,
   loadCatalogItems,
 } from "./statisticsSources.js";
 import {
@@ -215,6 +221,49 @@ export async function cleanupProcessedEventLocations({
   return { changed, failures };
 }
 
+export async function cleanupMalformedEventResources({
+  malformedEvents,
+  listingsBySource,
+  fetch,
+  cutoff,
+  removeResource = deleteResource,
+}) {
+  let changed = false;
+  let failures = 0;
+  for (const [resourceUrl, malformed] of Object.entries(malformedEvents || {})) {
+    const listing = listingsBySource.get(sourceIdFromRecord(malformed));
+    if (!listing?.available || !listing.resources.has(resourceUrl)) continue;
+    let lastModified = "";
+    try {
+      const response = await fetch(resourceUrl, { method: "HEAD" });
+      if (response.status === 404) {
+        delete malformedEvents[resourceUrl];
+        changed = true;
+        continue;
+      }
+      if (response.ok) {
+        lastModified = response.headers.get("last-modified") || "";
+      }
+    } catch {
+      // Persisted firstSeenAt remains the fallback retention timestamp.
+    }
+    const retentionTime = eventRetentionTime(
+      malformed.firstSeenAt,
+      lastModified
+    );
+    if (Number.isNaN(retentionTime) || retentionTime >= cutoff) continue;
+    try {
+      await removeResource(resourceUrl, fetch);
+      delete malformedEvents[resourceUrl];
+      listing.resources.delete(resourceUrl);
+      changed = true;
+    } catch {
+      failures += 1;
+    }
+  }
+  return { changed, failures };
+}
+
 export function buildRegistryEntryDiagnostic(registryId, invalidEntryCount) {
   const count = Math.max(0, Number(invalidEntryCount) || 0);
   if (!count) return null;
@@ -366,6 +415,12 @@ export class StatisticsScheduler {
       this.config,
       configuredStatisticsUrls
     );
+    let resolvedSurveyEventSources;
+    try {
+      resolvedSurveyEventSources = deriveSurveyEventSources(resolvedEventSources);
+    } catch {
+      fail();
+    }
     const legacyDownloadsUrl = configuredStatisticsUrls.downloads;
     if (
       (this.config.eventSources || []).some(
@@ -392,6 +447,7 @@ export class StatisticsScheduler {
       ...this.config.adminWebIds,
       ...this.config.registries.map((registry) => registry?.url),
       ...resolvedEventSources.map((source) => source?.url),
+      ...resolvedSurveyEventSources.map((source) => source?.url),
     ]) {
       if (!isSafeStatisticsHttpUrl(value)) fail();
     }
@@ -412,6 +468,17 @@ export class StatisticsScheduler {
     }
     if (
       resolvedEventSources.some(
+        (source) =>
+          !isStatisticsUrlWithinBase(
+            source.url,
+            configuredStatisticsUrls.events
+          )
+      )
+    ) {
+      fail();
+    }
+    if (
+      resolvedSurveyEventSources.some(
         (source) =>
           !isStatisticsUrlWithinBase(
             source.url,
@@ -523,6 +590,7 @@ export class StatisticsScheduler {
     const monthsToKeep = retainedMonths(currentMonth, this.config.retentionMonths);
     const configuredUrls = statisticsUrls(this.config.podBaseUrl);
     const eventSources = resolveStatisticsEventSources(this.config, configuredUrls);
+    const surveyEventSources = deriveSurveyEventSources(eventSources);
     const includesLegacyDownloads = eventSources.some(
       (source) =>
         source.url === configuredUrls.downloads && source.appendEnabled
@@ -555,23 +623,45 @@ export class StatisticsScheduler {
         );
       }
     }
+    for (const source of surveyEventSources) {
+      try {
+        await ensureEventSourceContainers(this.config.podBaseUrl, [source], fetch);
+      } catch (error) {
+        partialErrors.push(
+          makePartialError("survey-source-provision", source.id, error, [source.url])
+        );
+      }
+      try {
+        await reconcileEventSourceAcl([source], fetch, this.workerIdentity.webId);
+      } catch (error) {
+        partialErrors.push(
+          makePartialError("survey-source-acl", source.id, error, [source.url])
+        );
+      }
+    }
 
     const savedState =
       (await readJson(urls.aggregationState, fetch, {
         schemaVersion: STATISTICS_SCHEMA_VERSION,
         activityMonths: {},
         downloads: {},
+        surveys: {},
       })) || {};
     const downloadState = normalizeDownloadState(savedState.downloads, {
       legacySourceId: "legacy",
       legacySourceLabel: "Legacy",
     });
+    const surveyState = normalizeSurveyState(savedState.surveys);
     const activityMonths =
       savedState.activityMonths && typeof savedState.activityMonths === "object"
         ? { ...savedState.activityMonths }
         : {};
     const malformedEvents = normalizeMalformedEventState(
       savedState.malformedEvents,
+      now
+    );
+    const malformedSurveyEvents = normalizeMalformedEventState(
+      savedState.malformedSurveyEvents,
       now
     );
     const registries = [];
@@ -763,7 +853,78 @@ export class StatisticsScheduler {
         delete malformedEvents[resourceUrl];
       }
     });
+
+    const surveyEventSourceListings = await collectEventSourceListings(
+      surveyEventSources,
+      fetch
+    );
+    const surveyListingsBySource = new Map(
+      surveyEventSourceListings.map((listing) => [listing.source.id, listing])
+    );
+    for (const listing of surveyEventSourceListings) {
+      const { source } = listing;
+      if (!listing.available) {
+        partialErrors.push(
+          makePartialError("survey-events", source.id, listing.error, [source.url])
+        );
+        continue;
+      }
+      if (listing.unsafeReferenceCount) {
+        partialErrors.push({
+          scope: "survey-events",
+          source: source.id,
+          message: `${listing.unsafeReferenceCount} unsafe event references were ignored.`,
+        });
+      }
+      for (const resourceUrl of listing.resources) {
+        try {
+          const event = await loadCatalogSurveyEvent(resourceUrl, fetch);
+          if (
+            new Date(event.occurredAt).getTime() >
+            now.getTime() + 5 * 60 * 1000
+          ) {
+            throw new Error("Catalog survey occurredAt is in the future.");
+          }
+          const result = recordSurveyEvent(
+            surveyState,
+            {
+              ...event,
+              sourceId: source.id,
+              sourceLabel: source.label,
+            },
+            this.config.timezone
+          );
+          if (!result.added && !result.duplicate) {
+            throw new Error("Catalog survey event is invalid.");
+          }
+          if (result.conflict) {
+            partialErrors.push({
+              scope: "survey-event-conflict",
+              source: source.id,
+              message: "A survey event ID was reused with a different payload.",
+            });
+          }
+          delete malformedSurveyEvents[resourceUrl];
+        } catch (error) {
+          malformedSurveyEvents[resourceUrl] = {
+            firstSeenAt:
+              malformedSurveyEvents[resourceUrl]?.firstSeenAt || now.toISOString(),
+            sourceId: source.id,
+          };
+          partialErrors.push(
+            makePartialError("survey-event", source.id, error, [resourceUrl])
+          );
+        }
+      }
+    }
+    Object.entries(malformedSurveyEvents).forEach(([resourceUrl, record]) => {
+      const listing = surveyListingsBySource.get(sourceIdFromRecord(record));
+      if (listing?.available && !listing.resources.has(resourceUrl)) {
+        delete malformedSurveyEvents[resourceUrl];
+      }
+    });
     pruneDownloadState(downloadState, monthsToKeep, this.config.timezone);
+    pruneSurveyState(surveyState, monthsToKeep, this.config.timezone);
 
     const isActive = (member) =>
       Boolean(member.lastSeen) &&
@@ -827,6 +988,15 @@ export class StatisticsScheduler {
       monthsToKeep,
       downloadSourceMetadata
     );
+    const surveySourceMetadata = surveyEventSources.map(({ id, label }) => ({
+      id,
+      label,
+    }));
+    const survey = surveySnapshot(
+      surveyState,
+      monthsToKeep,
+      surveySourceMetadata
+    );
     const catalog = catalogSummary(Array.from(catalogItems.values()));
     const completedAt = new Date();
     const snapshot = {
@@ -839,6 +1009,7 @@ export class StatisticsScheduler {
       registries: registrySnapshots,
       activity,
       downloads,
+      survey,
       catalog,
       partialErrors,
       run: {
@@ -863,6 +1034,11 @@ export class StatisticsScheduler {
         [currentMonth],
         downloadSourceMetadata
       ),
+      survey: surveySnapshot(
+        surveyState,
+        [currentMonth],
+        surveySourceMetadata
+      ),
       catalog,
       partialErrorCount: partialErrors.length,
       run: snapshot.run,
@@ -872,8 +1048,11 @@ export class StatisticsScheduler {
       updatedAt: completedAt.toISOString(),
       activityMonths,
       downloads: downloadState,
+      surveys: surveyState,
       malformedEvents,
+      malformedSurveyEvents,
       eventSources: downloadSourceMetadata,
+      surveyEventSources: surveySourceMetadata,
     };
 
     await putJsonAtomic(urls.aggregationState, fetch, nextState);
@@ -896,39 +1075,36 @@ export class StatisticsScheduler {
       monthsToKeep,
       timezone: this.config.timezone,
     });
-    stateCleanupChanged = processedCleanup.changed;
-    cleanupFailures.rawEvents = processedCleanup.failures;
-    for (const [resourceUrl, malformed] of Object.entries(malformedEvents)) {
-      const listing = listingsBySource.get(sourceIdFromRecord(malformed));
-      if (!listing?.available || !listing.resources.has(resourceUrl)) continue;
-      let lastModified = "";
-      try {
-        const response = await fetch(resourceUrl, { method: "HEAD" });
-        if (response.status === 404) {
-          delete malformedEvents[resourceUrl];
-          stateCleanupChanged = true;
-          continue;
-        }
-        if (response.ok) {
-          lastModified = response.headers.get("last-modified") || "";
-        }
-      } catch {
-        // Persisted firstSeenAt remains the fallback retention timestamp.
-      }
-      const retentionTime = eventRetentionTime(
-        malformed.firstSeenAt,
-        lastModified
-      );
-      if (Number.isNaN(retentionTime) || retentionTime >= cutoff) continue;
-      try {
-        await deleteResource(resourceUrl, fetch);
-        delete malformedEvents[resourceUrl];
-        listing.resources.delete(resourceUrl);
-        stateCleanupChanged = true;
-      } catch {
-        cleanupFailures.malformedEvents += 1;
-      }
-    }
+    const surveyProcessedCleanup = await cleanupProcessedEventLocations({
+      downloadState: surveyState,
+      listingsBySource: surveyListingsBySource,
+      fetch,
+      cutoff,
+      monthsToKeep,
+      timezone: this.config.timezone,
+    });
+    stateCleanupChanged =
+      processedCleanup.changed || surveyProcessedCleanup.changed;
+    cleanupFailures.rawEvents =
+      processedCleanup.failures + surveyProcessedCleanup.failures;
+    const malformedCleanup = await cleanupMalformedEventResources({
+      malformedEvents,
+      listingsBySource,
+      fetch,
+      cutoff,
+    });
+    const malformedSurveyCleanup = await cleanupMalformedEventResources({
+      malformedEvents: malformedSurveyEvents,
+      listingsBySource: surveyListingsBySource,
+      fetch,
+      cutoff,
+    });
+    stateCleanupChanged =
+      stateCleanupChanged ||
+      malformedCleanup.changed ||
+      malformedSurveyCleanup.changed;
+    cleanupFailures.malformedEvents =
+      malformedCleanup.failures + malformedSurveyCleanup.failures;
     try {
       const monthlyResources = await listContainerResources(urls.months, fetch);
       const result = await reconcileMonthlySnapshots({

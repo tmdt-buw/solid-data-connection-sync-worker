@@ -1,11 +1,18 @@
 import { createHash, createHmac } from "node:crypto";
 
-export const STATISTICS_SCHEMA_VERSION = 3;
+export const STATISTICS_SCHEMA_VERSION = 4;
 export const EVENT_TYPES = [
   "dataset_download",
   "semantic_model_download",
 ];
 export const RETIRED_EVENT_TYPES = ["dataset_access"];
+export const SURVEY_VERSION = "catalog-usability-v1";
+export const SURVEY_QUESTIONS = [
+  "system_comprehensibility",
+  "dataset_findability",
+];
+export const SURVEY_SURFACES = ["embedded", "standalone"];
+const SURVEY_RATINGS = [1, 2, 3, 4, 5];
 
 export const DATASET_QUALITY_FIELDS = [
   "identifier",
@@ -484,6 +491,345 @@ export function pruneDownloadState(downloadState, monthsToKeep, timezone = "UTC"
   });
 }
 
+const emptySurveyRatings = () =>
+  Object.fromEntries(SURVEY_RATINGS.map((rating) => [String(rating), 0]));
+
+const normalizeSurveyQuestionCounters = (value = {}) => {
+  const ratings = Object.fromEntries(
+    SURVEY_RATINGS.map((rating) => [
+      String(rating),
+      Math.max(0, Number(value?.ratings?.[rating]) || 0),
+    ])
+  );
+  const responseCount = Object.values(ratings).reduce(
+    (total, count) => total + count,
+    0
+  );
+  const positiveCount = ratings["4"] + ratings["5"];
+  return { responseCount, positiveCount, ratings };
+};
+
+const emptySurveyQuestions = () =>
+  Object.fromEntries(
+    SURVEY_QUESTIONS.map((question) => [
+      question,
+      { responseCount: 0, positiveCount: 0, ratings: emptySurveyRatings() },
+    ])
+  );
+
+export function emptySurveyBucket() {
+  return {
+    questions: emptySurveyQuestions(),
+    byCatalogInstance: Object.create(null),
+  };
+}
+
+const normalizeSurveyQuestions = (value = {}) =>
+  Object.fromEntries(
+    SURVEY_QUESTIONS.map((question) => [
+      question,
+      normalizeSurveyQuestionCounters(value?.[question]),
+    ])
+  );
+
+const normalizeSurveySourceBucket = (
+  value,
+  fallbackId,
+  fallbackLabel = fallbackId
+) => ({
+  id: sourceIdOf(value?.id, fallbackId),
+  label: String(value?.label || fallbackLabel || fallbackId).trim() || fallbackId,
+  questions: normalizeSurveyQuestions(value?.questions),
+});
+
+const normalizeSurveyBucket = (value = {}) => {
+  const normalized = {
+    questions: normalizeSurveyQuestions(value?.questions),
+    byCatalogInstance: Object.create(null),
+  };
+  const rawSources = value?.byCatalogInstance;
+  const entries = Array.isArray(rawSources)
+    ? rawSources.map((entry) => [entry?.id, entry])
+    : Object.entries(
+        rawSources && typeof rawSources === "object" ? rawSources : {}
+      );
+  entries.forEach(([key, entry]) => {
+    if (!entry || typeof entry !== "object") return;
+    const id = sourceIdOf(entry.id, key);
+    normalized.byCatalogInstance[id] = normalizeSurveySourceBucket(
+      entry,
+      id,
+      id
+    );
+  });
+  return normalized;
+};
+
+export function normalizeSurveyState(value) {
+  const state = value && typeof value === "object" ? value : {};
+  const rawMonths =
+    state.months && typeof state.months === "object" ? state.months : {};
+  return {
+    months: Object.fromEntries(
+      Object.entries(rawMonths).map(([month, bucket]) => [
+        month,
+        normalizeSurveyBucket(bucket),
+      ])
+    ),
+    processed: normalizeDownloadState(
+      { processed: state.processed },
+      { legacySourceId: "survey", legacySourceLabel: "Survey" }
+    ).processed,
+  };
+}
+
+export function surveyEventFingerprint(event = {}) {
+  const occurredAt = new Date(event.occurredAt || "");
+  const payload = {
+    surveyVersion: String(event.surveyVersion || "").trim(),
+    question: String(event.question || event.questionId || "").trim(),
+    rating: Number(event.rating),
+    catalogSurface: String(event.catalogSurface || "").trim(),
+    occurredAt: Number.isNaN(occurredAt.getTime())
+      ? String(event.occurredAt || "").trim()
+      : occurredAt.toISOString(),
+  };
+  return createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+}
+
+const incrementSurveyQuestion = (questions, event) => {
+  const question = String(event.question || event.questionId || "").trim();
+  const counters = normalizeSurveyQuestionCounters(questions?.[question]);
+  const rating = String(Number(event.rating));
+  counters.ratings[rating] += 1;
+  counters.responseCount += 1;
+  if (rating === "4" || rating === "5") counters.positiveCount += 1;
+  questions[question] = counters;
+};
+
+export function recordSurveyEvent(surveyState, event, timezone) {
+  const surveyVersion = String(event?.surveyVersion || "").trim();
+  const question = String(event?.question || event?.questionId || "").trim();
+  const rating = Number(event?.rating);
+  const catalogSurface = String(event?.catalogSurface || "").trim();
+  const eventId = canonicalEventId(event?.eventId);
+  if (
+    surveyVersion !== SURVEY_VERSION ||
+    !SURVEY_QUESTIONS.includes(question) ||
+    !Number.isInteger(rating) ||
+    !SURVEY_RATINGS.includes(rating) ||
+    !SURVEY_SURFACES.includes(catalogSurface) ||
+    !eventId
+  ) {
+    return { added: false, duplicate: false, conflict: false, fingerprint: "" };
+  }
+
+  const fingerprint = surveyEventFingerprint(event);
+  const sourceId = sourceIdOf(event.sourceId, "survey");
+  const sourceLabel = String(event.sourceLabel || sourceId).trim() || sourceId;
+  const existing = surveyState.processed[eventId];
+  if (existing) {
+    addLocation(existing, event);
+    if (!existing.sourceId) existing.sourceId = sourceId;
+    if (!existing.fingerprint) existing.fingerprint = fingerprint;
+    const conflict = existing.fingerprint !== fingerprint;
+    if (conflict) {
+      existing.conflictFingerprints = Array.from(
+        new Set([...(existing.conflictFingerprints || []), fingerprint])
+      );
+    }
+    return { added: false, duplicate: true, conflict, fingerprint };
+  }
+
+  const month = monthInTimezone(event.occurredAt, timezone);
+  if (!month) {
+    return { added: false, duplicate: false, conflict: false, fingerprint };
+  }
+  const occurredAt = new Date(event.occurredAt);
+  if (Number.isNaN(occurredAt.getTime())) {
+    return { added: false, duplicate: false, conflict: false, fingerprint };
+  }
+
+  const resourceDocumentUrl = String(event.resourceDocumentUrl || "").trim();
+  surveyState.processed[eventId] = syncLegacyLocationFields({
+    sourceId,
+    fingerprint,
+    conflictFingerprints: [],
+    locations: resourceDocumentUrl
+      ? [{ sourceId, url: resourceDocumentUrl }]
+      : [],
+    occurredAt: occurredAt.toISOString(),
+  });
+  const bucket = surveyState.months[month] || emptySurveyBucket();
+  bucket.questions = normalizeSurveyQuestions(bucket.questions);
+  bucket.byCatalogInstance =
+    bucket.byCatalogInstance || Object.create(null);
+  incrementSurveyQuestion(bucket.questions, event);
+  const sourceBucket =
+    bucket.byCatalogInstance[sourceId] ||
+    normalizeSurveySourceBucket({}, sourceId, sourceLabel);
+  sourceBucket.label = sourceLabel;
+  incrementSurveyQuestion(sourceBucket.questions, event);
+  bucket.byCatalogInstance[sourceId] = sourceBucket;
+  surveyState.months[month] = bucket;
+  return { added: true, duplicate: false, conflict: false, fingerprint };
+}
+
+export function pruneSurveyState(surveyState, monthsToKeep, timezone = "UTC") {
+  const keep = new Set(monthsToKeep);
+  Object.keys(surveyState.months).forEach((month) => {
+    if (!keep.has(month)) delete surveyState.months[month];
+  });
+  Object.entries(surveyState.processed).forEach(([eventId, record]) => {
+    const hasRawResources = (record?.locations || []).some(({ url }) => url);
+    const month = monthInTimezone(record?.occurredAt, timezone);
+    if (!hasRawResources && month && !keep.has(month)) {
+      delete surveyState.processed[eventId];
+    }
+  });
+}
+
+const mergeSurveyQuestionCounters = (target, value = {}) => {
+  const counters = normalizeSurveyQuestionCounters(value);
+  SURVEY_RATINGS.forEach((rating) => {
+    target.ratings[String(rating)] += counters.ratings[String(rating)];
+  });
+  target.responseCount += counters.responseCount;
+  target.positiveCount += counters.positiveCount;
+};
+
+const snapshotSurveyQuestionCounters = (value = {}) => {
+  const counters = normalizeSurveyQuestionCounters(value);
+  return {
+    ...counters,
+    positiveRate: rate(counters.positiveCount, counters.responseCount),
+  };
+};
+
+export function surveySnapshot(surveyState, monthsToKeep, sources = []) {
+  const sourceMetadata = new Map();
+  sources.forEach((source) => {
+    const id = sourceIdOf(source?.id, "");
+    if (!id || sourceMetadata.has(id)) return;
+    sourceMetadata.set(id, {
+      id,
+      label: String(source?.label || id).trim() || id,
+    });
+  });
+  monthsToKeep.forEach((month) => {
+    const bucket = surveyState.months[month] || emptySurveyBucket();
+    Object.entries(bucket.byCatalogInstance || {}).forEach(([key, entry]) => {
+      const id = sourceIdOf(entry?.id, key);
+      if (!sourceMetadata.has(id)) {
+        sourceMetadata.set(id, {
+          id,
+          label: String(entry?.label || id).trim() || id,
+        });
+      }
+    });
+  });
+
+  const questions = Object.fromEntries(
+    SURVEY_QUESTIONS.map((question) => {
+      const total = normalizeSurveyQuestionCounters();
+      const monthly = [];
+      const sourceResults = new Map(
+        Array.from(sourceMetadata.values()).map(({ id, label }) => [
+          id,
+          {
+            id,
+            label,
+            counters: normalizeSurveyQuestionCounters(),
+            monthly: [],
+          },
+        ])
+      );
+      monthsToKeep.forEach((month) => {
+        const bucket = surveyState.months[month] || emptySurveyBucket();
+        const monthCounters = normalizeSurveyQuestionCounters(
+          bucket.questions?.[question]
+        );
+        monthly.push({
+          month,
+          ...snapshotSurveyQuestionCounters(monthCounters),
+        });
+        mergeSurveyQuestionCounters(total, monthCounters);
+        sourceResults.forEach((sourceResult, sourceId) => {
+          const sourceCounters = normalizeSurveyQuestionCounters(
+            bucket.byCatalogInstance?.[sourceId]?.questions?.[question]
+          );
+          sourceResult.monthly.push({
+            month,
+            ...snapshotSurveyQuestionCounters(sourceCounters),
+          });
+          mergeSurveyQuestionCounters(sourceResult.counters, sourceCounters);
+        });
+      });
+      return [
+        question,
+        {
+          ...snapshotSurveyQuestionCounters(total),
+          monthly,
+          byCatalogInstance: Array.from(sourceResults.values()).map(
+            ({ id, label, counters, monthly: sourceMonthly }) => ({
+              id,
+              label,
+              ...snapshotSurveyQuestionCounters(counters),
+              monthly: sourceMonthly,
+            })
+          ),
+        },
+      ];
+    })
+  );
+  return { version: SURVEY_VERSION, questions };
+}
+
+export function sanitizeSurveySnapshot(value = {}) {
+  const snapshot = value && typeof value === "object" ? value : {};
+  return {
+    version: SURVEY_VERSION,
+    questions: Object.fromEntries(
+      SURVEY_QUESTIONS.map((question) => {
+        const current = snapshot.questions?.[question] || {};
+        const sanitized = snapshotSurveyQuestionCounters(current);
+        const monthly = (Array.isArray(current.monthly) ? current.monthly : []).map(
+          (entry) => ({
+            month: String(entry?.month || ""),
+            ...snapshotSurveyQuestionCounters(entry),
+          })
+        );
+        const byCatalogInstance = (
+          Array.isArray(current.byCatalogInstance)
+            ? current.byCatalogInstance
+            : Object.values(
+                current.byCatalogInstance &&
+                  typeof current.byCatalogInstance === "object"
+                  ? current.byCatalogInstance
+                  : {}
+              )
+        ).flatMap((entry) => {
+          if (!entry || typeof entry !== "object") return [];
+          const id = String(entry.id || "").trim();
+          if (!id) return [];
+          return [{
+            id,
+            label: String(entry.label || id).trim() || id,
+            ...snapshotSurveyQuestionCounters(entry),
+            monthly: (Array.isArray(entry.monthly) ? entry.monthly : []).map(
+              (month) => ({
+                month: String(month?.month || ""),
+                ...snapshotSurveyQuestionCounters(month),
+              })
+            ),
+          }];
+        });
+        return [question, { ...sanitized, monthly, byCatalogInstance }];
+      })
+    ),
+  };
+}
+
 const mergeDownloadCounters = (target, value = {}) => {
   const byType = normalizeByType(value.byType);
   target.total += totalByType(byType);
@@ -592,6 +938,7 @@ export function sanitizeStatisticsSnapshotDownloads(value = {}) {
     ...snapshot,
     schemaVersion: STATISTICS_SCHEMA_VERSION,
     downloads: sanitizeDownloadsSnapshot(snapshot.downloads),
+    survey: sanitizeSurveySnapshot(snapshot.survey),
   };
   return {
     snapshot: sanitized,

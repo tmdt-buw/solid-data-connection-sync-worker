@@ -5,6 +5,7 @@ import {
   buildCleanupPartialErrors,
   buildRegistryEntryDiagnostic,
   cleanupProcessedEventLocations,
+  cleanupMalformedEventResources,
   collectEventSourceListings,
   publicStatisticsHealth,
   reconcileMonthlySnapshots,
@@ -92,7 +93,12 @@ test("retained monthly snapshots are sanitized and failures stay isolated", asyn
   assert.deepEqual(removed, [`${base}2026-05.json`]);
   assert.equal(writes.length, 1);
   assert.equal(writes[0].url, `${base}2026-06.json`);
-  assert.equal(writes[0].value.schemaVersion, 3);
+  assert.equal(writes[0].value.schemaVersion, 4);
+  assert.equal(writes[0].value.survey.version, "catalog-usability-v1");
+  assert.equal(
+    writes[0].value.survey.questions.system_comprehensibility.responseCount,
+    0
+  );
   assert.deepEqual(writes[0].value.downloads.byType, {
     dataset_download: 1,
     semantic_model_download: 0,
@@ -273,6 +279,52 @@ test("raw retention touches locations only for successfully listed sources", asy
   assert.deepEqual(downloadState.processed.old.urls, [
     "https://pod.example/dace/preserved.ttl",
   ]);
+  assert.deepEqual(result, { changed: true, failures: 0 });
+});
+
+test("malformed survey retention is isolated to successfully listed survey sources", async () => {
+  const malformedEvents = {
+    "https://pod.example/test/survey-responses/old.ttl": {
+      firstSeenAt: "2025-01-01T00:00:00.000Z",
+      sourceId: "test",
+    },
+    "https://pod.example/dace/survey-responses/preserved.ttl": {
+      firstSeenAt: "2025-01-01T00:00:00.000Z",
+      sourceId: "dace",
+    },
+  };
+  const listingsBySource = new Map([
+    [
+      "test",
+      {
+        available: true,
+        resources: new Set([
+          "https://pod.example/test/survey-responses/old.ttl",
+        ]),
+      },
+    ],
+    ["dace", { available: false, resources: new Set() }],
+  ]);
+  const removed = [];
+  const result = await cleanupMalformedEventResources({
+    malformedEvents,
+    listingsBySource,
+    fetch: async () => new Response("", { status: 200 }),
+    cutoff: Date.parse("2026-01-01T00:00:00.000Z"),
+    removeResource: async (url) => removed.push(url),
+  });
+  assert.deepEqual(removed, [
+    "https://pod.example/test/survey-responses/old.ttl",
+  ]);
+  assert.equal(
+    malformedEvents["https://pod.example/test/survey-responses/old.ttl"],
+    undefined
+  );
+  assert.ok(
+    malformedEvents[
+      "https://pod.example/dace/survey-responses/preserved.ttl"
+    ]
+  );
   assert.deepEqual(result, { changed: true, failures: 0 });
 });
 

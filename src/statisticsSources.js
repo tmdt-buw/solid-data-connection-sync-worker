@@ -18,6 +18,11 @@ import {
   requireSafeStatisticsHttpUrl,
   UnsafeStatisticsUrlError,
 } from "./statisticsUrlSafety.js";
+import {
+  SURVEY_QUESTIONS,
+  SURVEY_SURFACES,
+  SURVEY_VERSION,
+} from "./statisticsModel.js";
 
 const RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const PIM_STORAGE = "http://www.w3.org/ns/pim/space#storage";
@@ -338,6 +343,60 @@ export async function loadCatalogEvent(resourceDocumentUrl, fetch) {
     datasetUrl: canonicalDatasetUrl.href,
     datasetTitle,
     registryContext,
+    occurredAt: occurredAt.toISOString(),
+    resourceDocumentUrl,
+  };
+}
+
+export async function loadCatalogSurveyEvent(resourceDocumentUrl, fetch) {
+  const dataset = await getSolidDataset(resourceDocumentUrl, { fetch });
+  const thing =
+    firstThingByType(dataset, [`${STATISTICS}CatalogSurveyResponse`]) ||
+    getThing(dataset, `${resourceDocumentUrl}#it`) ||
+    getThingAll(dataset)[0] ||
+    null;
+  if (!thing) throw new Error("Catalog survey event has no RDF subject.");
+
+  const eventId = firstValue(thing, `${STATISTICS}eventId`).trim();
+  const surveyVersion = firstValue(
+    thing,
+    `${STATISTICS}surveyVersion`
+  ).trim();
+  const question = firstValue(thing, `${STATISTICS}questionId`).trim();
+  const rawRating = firstValue(thing, `${STATISTICS}rating`).trim();
+  const catalogSurface = firstValue(
+    thing,
+    `${STATISTICS}catalogSurface`
+  ).trim();
+  const occurredAt = dateValue(thing, [`${STATISTICS}occurredAt`]);
+
+  if (
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
+      eventId
+    )
+  ) {
+    throw new Error("Catalog survey eventId is not a UUID.");
+  }
+  if (surveyVersion !== SURVEY_VERSION) {
+    throw new Error("Catalog survey version is not supported.");
+  }
+  if (!SURVEY_QUESTIONS.includes(question)) {
+    throw new Error("Catalog survey questionId is not supported.");
+  }
+  if (!/^[1-5]$/.test(rawRating)) {
+    throw new Error("Catalog survey rating must be an integer from 1 to 5.");
+  }
+  if (!SURVEY_SURFACES.includes(catalogSurface)) {
+    throw new Error("Catalog survey surface is not supported.");
+  }
+  if (!occurredAt) throw new Error("Catalog survey occurredAt is invalid.");
+
+  return {
+    eventId: eventId.toLowerCase(),
+    surveyVersion,
+    question,
+    rating: Number(rawRating),
+    catalogSurface,
     occurredAt: occurredAt.toISOString(),
     resourceDocumentUrl,
   };

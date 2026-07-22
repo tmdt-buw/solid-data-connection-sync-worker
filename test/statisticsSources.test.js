@@ -15,6 +15,7 @@ import {
   loadActivity,
   loadCatalogItems,
   loadCatalogEvent,
+  loadCatalogSurveyEvent,
 } from "../src/statisticsSources.js";
 
 const DCAT = "http://www.w3.org/ns/dcat#";
@@ -276,5 +277,70 @@ test("catalog events reject dataset URLs with credentials or query data", async 
         headers: { "Content-Type": "text/turtle" },
       });
     await assert.rejects(() => loadCatalogEvent(resourceUrl, fetch));
+  }
+});
+
+test("catalog survey parser accepts the anonymous per-question Turtle contract", async () => {
+  const resourceUrl =
+    "https://pod.example/statistics/events/catalog-instances/test/survey-responses/event-1.ttl";
+  const turtle = `
+@prefix stats: <https://w3id.org/solid-dataspace-manager/statistics#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+<#event> a stats:CatalogSurveyResponse ;
+  stats:eventId "123e4567-e89b-42d3-a456-426614174020" ;
+  stats:surveyVersion "catalog-usability-v1" ;
+  stats:questionId "system_comprehensibility" ;
+  stats:rating "4"^^xsd:integer ;
+  stats:catalogSurface "embedded" ;
+  stats:occurredAt "2026-07-14T10:00:00.000Z"^^xsd:dateTime .
+`;
+  const fetch = async () =>
+    new Response(turtle, {
+      status: 200,
+      headers: { "Content-Type": "text/turtle" },
+    });
+  assert.deepEqual(await loadCatalogSurveyEvent(resourceUrl, fetch), {
+    eventId: "123e4567-e89b-42d3-a456-426614174020",
+    surveyVersion: "catalog-usability-v1",
+    question: "system_comprehensibility",
+    rating: 4,
+    catalogSurface: "embedded",
+    occurredAt: "2026-07-14T10:00:00.000Z",
+    resourceDocumentUrl: resourceUrl,
+  });
+});
+
+test("catalog survey parser rejects unsupported versions, questions, ratings, and surfaces", async () => {
+  const resourceUrl =
+    "https://pod.example/statistics/events/catalog-instances/test/survey-responses/invalid.ttl";
+  const turtle = ({
+    surveyVersion = "catalog-usability-v1",
+    questionId = "dataset_findability",
+    rating = "5",
+    catalogSurface = "standalone",
+  } = {}) => `
+@prefix stats: <https://w3id.org/solid-dataspace-manager/statistics#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+<#event> a stats:CatalogSurveyResponse ;
+  stats:eventId "123e4567-e89b-42d3-a456-426614174021" ;
+  stats:surveyVersion "${surveyVersion}" ;
+  stats:questionId "${questionId}" ;
+  stats:rating "${rating}"^^xsd:integer ;
+  stats:catalogSurface "${catalogSurface}" ;
+  stats:occurredAt "2026-07-14T10:00:00.000Z"^^xsd:dateTime .
+`;
+  for (const values of [
+    { surveyVersion: "catalog-usability-v2" },
+    { questionId: "unknown" },
+    { rating: "0" },
+    { rating: "4.5" },
+    { catalogSurface: "unknown" },
+  ]) {
+    const fetch = async () =>
+      new Response(turtle(values), {
+        status: 200,
+        headers: { "Content-Type": "text/turtle" },
+      });
+    await assert.rejects(() => loadCatalogSurveyEvent(resourceUrl, fetch));
   }
 });

@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   STATISTICS_SCHEMA_VERSION,
+  SURVEY_VERSION,
   addDownloadEvent,
   catalogEventFingerprint,
   catalogSummary,
@@ -10,13 +11,18 @@ import {
   isIngestibleCatalogEventType,
   normalizeDownloadState,
   normalizeMalformedEventState,
+  normalizeSurveyState,
   pseudonymizeWebId,
   pruneDownloadState,
+  pruneSurveyState,
   rate,
   recordDownloadEvent,
+  recordSurveyEvent,
   retainedMonths,
   safeErrorMessage,
   sanitizeStatisticsSnapshotDownloads,
+  surveyEventFingerprint,
+  surveySnapshot,
 } from "../src/statisticsModel.js";
 
 test("WebIDs are represented by stable, versioned HMAC pseudonyms", () => {
@@ -148,8 +154,8 @@ test("download retention keeps an event tombstone until its aggregate month expi
   assert.equal(state.processed.old, undefined);
 });
 
-test("schema v3 globally deduplicates event IDs and records every source location", () => {
-  assert.equal(STATISTICS_SCHEMA_VERSION, 3);
+test("schema v4 globally deduplicates event IDs and records every source location", () => {
+  assert.equal(STATISTICS_SCHEMA_VERSION, 4);
   const state = normalizeDownloadState({});
   const event = {
     eventId: "123e4567-e89b-42d3-a456-426614174000",
@@ -231,6 +237,148 @@ test("same event ID with a changed payload is fingerprinted as a conflict", () =
   assert.deepEqual(state.processed.reused.conflictFingerprints, [
     conflict.fingerprint,
   ]);
+});
+
+test("survey questions aggregate independently by month and catalog instance", () => {
+  const state = normalizeSurveyState({});
+  const base = {
+    surveyVersion: SURVEY_VERSION,
+    catalogSurface: "embedded",
+    occurredAt: "2026-07-04T10:00:00.000Z",
+  };
+  const comprehensibility = {
+    ...base,
+    eventId: "123e4567-e89b-42d3-a456-426614174010",
+    questionId: "system_comprehensibility",
+    rating: 4,
+    sourceId: "test",
+    sourceLabel: "Test",
+    resourceDocumentUrl: "https://stats.example/test/survey/one.ttl",
+  };
+  const findability = {
+    ...base,
+    eventId: "123e4567-e89b-42d3-a456-426614174011",
+    questionId: "dataset_findability",
+    rating: 3,
+    sourceId: "dace",
+    sourceLabel: "DACE",
+    resourceDocumentUrl: "https://stats.example/dace/survey/two.ttl",
+  };
+  const comprehensibilityNegative = {
+    ...base,
+    eventId: "123e4567-e89b-42d3-a456-426614174014",
+    questionId: "system_comprehensibility",
+    rating: 2,
+    sourceId: "dace",
+    sourceLabel: "DACE",
+    resourceDocumentUrl: "https://stats.example/dace/survey/three.ttl",
+  };
+
+  assert.equal(recordSurveyEvent(state, comprehensibility, "UTC").added, true);
+  assert.equal(recordSurveyEvent(state, findability, "UTC").added, true);
+  assert.equal(
+    recordSurveyEvent(state, comprehensibilityNegative, "UTC").added,
+    true
+  );
+  const duplicate = recordSurveyEvent(
+    state,
+    {
+      ...comprehensibility,
+      resourceDocumentUrl: "https://stats.example/test/survey/duplicate.ttl",
+    },
+    "UTC"
+  );
+  assert.equal(duplicate.duplicate, true);
+  assert.equal(duplicate.conflict, false);
+
+  const snapshot = surveySnapshot(state, ["2026-07"], [
+    { id: "test", label: "Test" },
+    { id: "dace", label: "DACE" },
+  ]);
+  assert.equal(snapshot.version, SURVEY_VERSION);
+  assert.deepEqual(snapshot.questions.system_comprehensibility.ratings, {
+    "1": 0,
+    "2": 1,
+    "3": 0,
+    "4": 1,
+    "5": 0,
+  });
+  assert.equal(snapshot.questions.system_comprehensibility.responseCount, 2);
+  assert.equal(snapshot.questions.system_comprehensibility.positiveCount, 1);
+  assert.equal(snapshot.questions.system_comprehensibility.positiveRate, 0.5);
+  assert.equal(snapshot.questions.dataset_findability.responseCount, 1);
+  assert.equal(snapshot.questions.dataset_findability.positiveCount, 0);
+  assert.equal(snapshot.questions.dataset_findability.positiveRate, 0);
+  assert.deepEqual(
+    snapshot.questions.system_comprehensibility.byCatalogInstance.map(
+      ({ id, responseCount }) => ({ id, responseCount })
+    ),
+    [
+      { id: "test", responseCount: 1 },
+      { id: "dace", responseCount: 1 },
+    ]
+  );
+  assert.equal(
+    snapshot.questions.dataset_findability.byCatalogInstance[1].responseCount,
+    1
+  );
+  assert.deepEqual(state.processed[comprehensibility.eventId].urls, [
+    "https://stats.example/test/survey/one.ttl",
+    "https://stats.example/test/survey/duplicate.ttl",
+  ]);
+});
+
+test("survey event IDs are globally deduplicated and conflicting answers do not increment", () => {
+  const state = normalizeSurveyState({});
+  const event = {
+    eventId: "123e4567-e89b-42d3-a456-426614174012",
+    surveyVersion: SURVEY_VERSION,
+    question: "dataset_findability",
+    rating: 5,
+    catalogSurface: "standalone",
+    occurredAt: "2026-07-04T10:00:00.000Z",
+    sourceId: "test",
+  };
+  assert.equal(recordSurveyEvent(state, event, "UTC").added, true);
+  const conflict = recordSurveyEvent(
+    state,
+    { ...event, rating: 1, sourceId: "dace" },
+    "UTC"
+  );
+  assert.equal(conflict.conflict, true);
+  assert.equal(conflict.fingerprint, surveyEventFingerprint({ ...event, rating: 1 }));
+  const snapshot = surveySnapshot(state, ["2026-07"]);
+  assert.equal(snapshot.questions.dataset_findability.responseCount, 1);
+  assert.equal(snapshot.questions.dataset_findability.positiveCount, 1);
+});
+
+test("survey retention keeps URL-free tombstones until the aggregate month expires", () => {
+  const state = normalizeSurveyState({});
+  const event = {
+    eventId: "123e4567-e89b-42d3-a456-426614174013",
+    surveyVersion: SURVEY_VERSION,
+    question: "system_comprehensibility",
+    rating: 4,
+    catalogSurface: "embedded",
+    occurredAt: "2025-01-02T00:00:00.000Z",
+  };
+  recordSurveyEvent(state, event, "UTC");
+  state.processed[event.eventId].locations = [];
+  state.processed[event.eventId].urls = [];
+  state.processed[event.eventId].url = "";
+
+  pruneSurveyState(state, ["2025-01", "2026-07"], "UTC");
+  assert.ok(state.processed[event.eventId]);
+  assert.equal(recordSurveyEvent(state, event, "UTC").added, false);
+  assert.equal(
+    surveySnapshot(state, ["2025-01"]).questions.system_comprehensibility
+      .responseCount,
+    1
+  );
+
+  pruneSurveyState(state, ["2026-07"], "UTC");
+  assert.equal(state.processed[event.eventId], undefined);
+  assert.equal(state.months["2025-01"], undefined);
 });
 
 test("source buckets remain safe for prototype-like IDs in migrated state", () => {
@@ -436,7 +584,13 @@ test("retained snapshot sanitization removes access clicks at every aggregate le
   });
 
   assert.equal(changed, true);
-  assert.equal(snapshot.schemaVersion, 3);
+  assert.equal(snapshot.schemaVersion, 4);
+  assert.equal(snapshot.survey.version, SURVEY_VERSION);
+  assert.equal(
+    snapshot.survey.questions.system_comprehensibility.responseCount,
+    0
+  );
+  assert.equal(snapshot.survey.questions.dataset_findability.responseCount, 0);
   assert.equal(snapshot.downloads.total, 5);
   assert.deepEqual(snapshot.downloads.byType, {
     dataset_download: 4,

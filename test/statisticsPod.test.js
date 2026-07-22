@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  deriveSurveyEventSources,
   ensureStatisticsContainers,
   eventSourceContainerChain,
   listContainerResources,
@@ -10,6 +11,45 @@ import {
 } from "../src/statisticsPod.js";
 
 const response = (status = 201) => ({ ok: status >= 200 && status < 300, status });
+
+test("survey sources derive only from canonical non-legacy catalog instances", () => {
+  const sources = deriveSurveyEventSources([
+    {
+      id: "test",
+      label: "Test",
+      url: "https://pod.example/statistics/events/catalog-instances/test/downloads/",
+      legacy: false,
+    },
+    {
+      id: "legacy",
+      label: "Legacy",
+      url: "https://pod.example/statistics/events/downloads/",
+      legacy: true,
+    },
+  ]);
+  assert.deepEqual(sources.map(({ id, url }) => ({ id, url })), [
+    {
+      id: "test",
+      url: "https://pod.example/statistics/events/catalog-instances/test/survey-responses/",
+    },
+  ]);
+  assert.throws(() =>
+    deriveSurveyEventSources([
+      {
+        id: "test",
+        url: "https://pod.example/statistics/events/catalog-instances/dace/downloads/",
+      },
+    ])
+  );
+  assert.throws(() =>
+    deriveSurveyEventSources([
+      {
+        id: "test",
+        url: "https://pod.example/statistics/events/downloads/",
+      },
+    ])
+  );
+});
 
 test("statistics ACLs keep raw data private and grant admins activity ownership plus snapshot read", async () => {
   const writes = [];

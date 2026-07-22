@@ -99,6 +99,26 @@ all missing parent containers, creates the configured leaf, and reconciles its A
 the worker WebID receives Read, Append, Write, and Control (including defaults),
 while `acl:AuthenticatedAgent` receives Append on the leaf only.
 
+For every configured non-Legacy download source, the worker also derives the
+canonical sibling
+`<STATISTICS_POD_BASE_URL>/events/catalog-instances/<id>/survey-responses/`.
+It creates the missing containers and applies the same worker-full-access plus
+authenticated-append-only leaf ACL. The Legacy download drain never produces a
+survey container, and no additional worker environment variable is required.
+Non-canonical source paths fail closed during configuration validation.
+
+The survey contract stores one anonymous Turtle event per answered question.
+Supported `questionId` values are `system_comprehensibility` and
+`dataset_findability`; `surveyVersion` is `catalog-usability-v1`, `rating` is an
+integer from 1 through 5, and `catalogSurface` is `embedded` or `standalone`.
+Each event also has a UUID `eventId` and an `occurredAt` timestamp. Ratings 4
+and 5 count as positive. The two questions have independent response counts
+and therefore independent denominators. WebIDs, dataset URLs, user agents, and
+free text are not part of this event contract. These counters measure answers,
+not reliably unique people across browsers or devices. The RDF payload is
+identity-free, but the authenticated write can still be represented in the
+Solid server's operational access logs.
+
 For backwards compatibility, an absent source list reads
 `events/downloads/`. With an explicit list, that legacy source is included by
 default as well, so old catalog clients keep working during migration. Set
@@ -116,7 +136,9 @@ statistics/
   events/downloads/          # authenticated append, worker read/write
   events/catalog-instances/
     test/downloads/          # one authenticated-append leaf per catalog instance
+    test/survey-responses/   # anonymous per-question survey events
     dace/downloads/
+    dace/survey-responses/
   snapshots/current.json     # configured admins read
   snapshots/months/*.json    # aggregate-only history, no member IDs
   state/aggregation.json     # worker only
@@ -132,7 +154,7 @@ aggregate month leaves the aggregate retention window (24 months by default).
 This keeps retained totals idempotent if an old event resource is replayed.
 Cleanup runs only after state and snapshots have been committed.
 
-Snapshot and aggregation state schema version 3 keeps the global
+Snapshot and aggregation state schema version 4 keeps the global
 `downloads.total`, `downloads.byType`, `downloads.datasets`, and
 `downloads.monthly` fields plus `downloads.byCatalogInstance`, an array of
 `{id,label,total,byType,datasets,monthly}` entries. Event IDs are deduplicated
@@ -144,6 +166,17 @@ Only `dataset_download` and `semantic_model_download` contribute to these
 counters. Retired `dataset_access` events are ignored without producing a
 partial error and retained only as URL-cleanup tombstones until normal raw-event
 retention removes their resources.
+
+Version 4 adds `survey.version` and the independent
+`survey.questions.system_comprehensibility` and
+`survey.questions.dataset_findability` aggregates. Each question exposes
+`responseCount`, `positiveCount`, `positiveRate`, the `ratings` distribution,
+`monthly`, and `byCatalogInstance` (including per-instance monthly values).
+Version-3 state and retained monthly snapshots migrate to empty survey
+aggregates without changing existing download, activity, or catalog metrics.
+Survey UUIDs are deduplicated independently from download UUIDs. Survey raw
+events and malformed survey resources use the same retention and safe cleanup
+rules as download events.
 
 ### One-time removal of the former `statistics-local/` container
 

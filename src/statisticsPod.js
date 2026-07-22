@@ -88,6 +88,31 @@ export function eventSourceContainerChain(baseUrl, sourceUrl) {
   return chain;
 }
 
+export function deriveSurveyEventSources(sources = []) {
+  return (sources || []).flatMap((source) => {
+    if (source?.legacy) return [];
+    const downloadsUrl = normalizeSafeStatisticsContainerUrl(source?.url);
+    const id = String(source?.id || "").trim();
+    const expectedSuffix = `/events/catalog-instances/${encodeURIComponent(
+      id
+    )}/downloads/`;
+    if (
+      !id ||
+      !downloadsUrl ||
+      !downloadsUrl.pathname.endsWith(expectedSuffix)
+    ) {
+      throw new UnsafeStatisticsUrlError();
+    }
+    const surveyUrl = new URL("../survey-responses/", downloadsUrl.href);
+    return [{
+      ...source,
+      url: surveyUrl.href,
+      appendEnabled: true,
+      optionalMissing: false,
+    }];
+  });
+}
+
 export async function ensureEventSourceContainers(baseUrl, sources, fetch) {
   const ensured = new Set();
   for (const source of sources || []) {
