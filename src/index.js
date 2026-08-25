@@ -7,11 +7,16 @@ import {
   StatisticsScheduler,
   publicStatisticsHealth,
 } from "./statisticsScheduler.js";
+import { EnvironmentalScenarioScheduler } from "./environmentalScenarioScheduler.js";
 
 const store = new WorkerDatabase();
 const authManager = new SolidAuthManager();
 const scheduler = new SyncScheduler({ store, authManager });
 const statisticsScheduler = new StatisticsScheduler({ authManager });
+const environmentalScenarioScheduler = new EnvironmentalScenarioScheduler({
+  store,
+  authManager,
+});
 const registrationSyncTimers = new Map();
 
 const app = express();
@@ -34,7 +39,21 @@ app.get("/health", (_req, res) => {
     syncIntervalMinutes,
     authMode: config.authMode,
     workerWebId: config.workerWebId,
+    environmentalScenario: {
+      enabled: config.environmentalScenario.enabled,
+      pollSeconds: config.environmentalScenario.pollSeconds,
+      ...environmentalScenarioScheduler.getHealth(),
+    },
   });
+});
+
+app.get("/environmental/scenario", (_req, res) => {
+  res.set({
+    "Cache-Control": "no-store",
+    Pragma: "no-cache",
+    "X-Content-Type-Options": "nosniff",
+  });
+  res.json(environmentalScenarioScheduler.getPublicState());
 });
 
 app.get("/statistics/health", (_req, res) => {
@@ -124,10 +143,12 @@ app.listen(config.port, () => {
   console.log(`sync tick: ${config.syncTickSeconds}s`);
   scheduler.start();
   statisticsScheduler.start();
+  environmentalScenarioScheduler.start();
 });
 
 process.on("SIGTERM", () => {
   scheduler.stop();
   statisticsScheduler.stop();
+  environmentalScenarioScheduler.stop();
   process.exit(0);
 });

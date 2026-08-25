@@ -57,6 +57,91 @@ Participant registration:
 POST /participants
 ```
 
+## Environmental Monitoring scenario
+
+The optional Environmental Monitoring scheduler reuses the worker service WebID
+and OIDC client. Every 30 seconds it checks one fixed public Solid Tours marker.
+For each new `scenarioRunId` it makes at most one custom `sdm:AccessRequest` for
+read-only access to the corresponding restricted activity snapshot. The current
+snapshot can contain up to 100 completed activities in one donation and still
+uses one run ID, one Catalog dataset, one access request, and one read grant. A successful
+authenticated GET, rather than an inbox decision, is the proof that access was
+granted.
+
+Enable it with:
+
+```bash
+ENVIRONMENTAL_SCENARIO_ENABLED=true
+ENVIRONMENTAL_SCENARIO_OWNER_WEBID=https://pod.example/hannah/profile/card#me
+ENVIRONMENTAL_SCENARIO_MARKER_URL=https://pod.example/hannah/solid-tours/public/current-run.json
+ENVIRONMENTAL_SCENARIO_DATA_URL_PREFIX=https://pod.example/hannah/solid-tours/runs/
+ENVIRONMENTAL_SCENARIO_POLL_SECONDS=30
+ENVIRONMENTAL_SCENARIO_MAX_BYTES=2097152
+ENVIRONMENTAL_SCENARIO_REQUEST_TIMEOUT_MS=20000
+```
+
+The marker is a small public JSON document:
+
+```json
+{
+  "schemaVersion": 1,
+  "source": "solid-tours",
+  "status": "published",
+  "scenarioRunId": "00000000-0000-4000-8000-000000000000",
+  "datasetIdentifier": "solid-tours-activity-00000000-0000-4000-8000-000000000000",
+  "catalogDatasetUrl": "https://pod.example/catalog/activity#it",
+  "distributionUrl": "https://pod.example/hannah/solid-tours/runs/00000000-0000-4000-8000-000000000000/activity.geojson",
+  "publishedAt": "2026-08-20T12:00:00.000Z"
+}
+```
+
+`status: "reset"`, a new run ID, or a missing marker archives the previous
+local state and immediately removes its public in-memory result. Reusing an
+archived run ID is rejected. The activity resource must remain anonymous-inaccessible
+and normally contains a schema-3.0 GeoJSON `FeatureCollection`. Its top-level
+`properties` are `source: "solid-tours"`, the matching `scenarioRunId`,
+`donationScope: "all-completed-activities"`, and an `activityCount` matching
+the feature count. Each of its 1 to 100 features has `MultiLineString` geometry
+and the Solid Tours activity summary contract. The total collection is limited
+to 20,000 coordinate points and the configured byte limit. Schema-2.0 single
+`Feature` snapshots remain readable during migration.
+
+Each feature's properties use `activityType` (`walking` or `cycling`),
+`completedDate`, and:
+
+```json
+{
+  "activitySummary": {
+    "distanceMeters": 2250,
+    "activeMinutes": 30,
+    "durationSource": "default-speed",
+    "derivationModel": "solid-tours-demo-v1",
+    "averagePaceMinutesPerKm": 13.3,
+    "estimatedSteps": 3000
+  }
+}
+```
+
+`durationSource` is `osrm`, `gpx`, or `default-speed`. Walking summaries use
+pace plus steps; cycling summaries use `averageSpeedKmh`. Active minutes are
+rounded to five minutes and estimated walking steps to 100.
+
+The same-origin dashboard endpoint is:
+
+```bash
+GET /environmental/scenario
+```
+
+Before consent, after revocation, and during failures it returns
+`activities: null`, `track: null`, and `activitySummary: null`. Once access is
+granted, `activities` contains every validated item as
+`{ track, activitySummary }`. The top-level `track` and `activitySummary` remain
+deprecated aliases for the first item so existing single-route consumers keep
+working during migration. Pod URLs, WebIDs, request IDs, raw properties, and
+internal errors are never returned. Responses use
+`Cache-Control: no-store`. Raw activity data and sanitized output are not stored
+in SQLite; only request and access status are durable.
+
 ## Anonymous usage statistics
 
 The optional statistics scheduler reuses the worker's existing service identity.

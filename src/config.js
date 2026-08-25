@@ -101,6 +101,30 @@ const normalizeContainerUrl = (value) => {
   }
 };
 
+const normalizeEnvironmentalHttpsUrl = (
+  value,
+  { allowHash = false, container = false } = {}
+) => {
+  try {
+    const url = new URL(String(value || "").trim());
+    if (
+      url.protocol !== "https:" ||
+      url.username ||
+      url.password ||
+      url.search ||
+      (!allowHash && url.hash)
+    ) {
+      return "";
+    }
+    if (container) {
+      url.pathname = `${url.pathname.replace(/\/+$/, "")}/`;
+    }
+    return url.href;
+  } catch {
+    return "";
+  }
+};
+
 export const normalizeRelativeResourcePath = (value) => {
   const raw = String(value || "").trim().replace(/\\/g, "/");
   if (!raw || raw.startsWith("/") || raw.includes("?") || raw.includes("#")) {
@@ -176,6 +200,31 @@ export const config = {
     "SOLID_SYNC_WORKER_CLIENT_SECRET"
   ),
   allowedOrigins: listEnv("WORKER_ALLOWED_ORIGINS"),
+  environmentalScenario: {
+    enabled: booleanEnv("ENVIRONMENTAL_SCENARIO_ENABLED", false),
+    pollSeconds: integerEnv("ENVIRONMENTAL_SCENARIO_POLL_SECONDS", 30, {
+      min: 10,
+    }),
+    ownerWebId: normalizeEnvironmentalHttpsUrl(
+      process.env.ENVIRONMENTAL_SCENARIO_OWNER_WEBID,
+      { allowHash: true }
+    ),
+    markerUrl: normalizeEnvironmentalHttpsUrl(
+      process.env.ENVIRONMENTAL_SCENARIO_MARKER_URL
+    ),
+    dataUrlPrefix: normalizeEnvironmentalHttpsUrl(
+      process.env.ENVIRONMENTAL_SCENARIO_DATA_URL_PREFIX,
+      { container: true }
+    ),
+    maxBytes: integerEnv("ENVIRONMENTAL_SCENARIO_MAX_BYTES", 2_097_152, {
+      min: 1024,
+    }),
+    requestTimeoutMs: integerEnv(
+      "ENVIRONMENTAL_SCENARIO_REQUEST_TIMEOUT_MS",
+      20_000,
+      { min: 1000 }
+    ),
+  },
   statistics: {
     enabled: booleanEnv("STATISTICS_ENABLED", false),
     podBaseUrl: normalizeContainerUrl(process.env.STATISTICS_POD_BASE_URL),
