@@ -160,8 +160,8 @@ export const normalizeRelativeResourcePath = (value) => {
   return segments.join("/");
 };
 
-const statisticsRegistries = jsonArrayEnv("STATISTICS_REGISTRIES_JSON")
-  .map((entry, index) => {
+const normalizeRegistries = (entries, { strict = false } = {}) => {
+  const registries = entries.map((entry, index) => {
     const source = typeof entry === "string" ? { url: entry } : entry || {};
     const url = normalizeContainerUrl(source.url);
     if (!url) return null;
@@ -171,13 +171,47 @@ const statisticsRegistries = jsonArrayEnv("STATISTICS_REGISTRIES_JSON")
     } catch {
       // The URL was already validated above.
     }
+    const id = String(source.id || fallbackId).trim();
+    if (
+      strict &&
+      (!isValidStatisticsEventSourceId(id) || id.toLowerCase() === "legacy")
+    ) {
+      return null;
+    }
     return {
-      id: String(source.id || fallbackId).trim(),
+      id,
       label: String(source.label || source.name || source.id || fallbackId).trim(),
       url,
     };
-  })
-  .filter(Boolean);
+  }).filter(Boolean);
+  if (!strict) return registries;
+  return registries.filter(
+    (entry, index, all) =>
+      all.findIndex(
+        (candidate) => candidate.id === entry.id || candidate.url === entry.url
+      ) === index
+  );
+};
+
+export const resolveEnvironmentalRegistries = (
+  environmentalEntries,
+  statisticsEntries
+) => {
+  const dedicated = normalizeRegistries(environmentalEntries || [], {
+    strict: true,
+  });
+  return dedicated.length
+    ? dedicated
+    : normalizeRegistries(statisticsEntries || [], { strict: true });
+};
+
+const statisticsRegistries = normalizeRegistries(
+  jsonArrayEnv("STATISTICS_REGISTRIES_JSON")
+);
+const environmentalRegistries = resolveEnvironmentalRegistries(
+  jsonArrayEnv("ENVIRONMENTAL_SCENARIO_REGISTRIES_JSON"),
+  jsonArrayEnv("STATISTICS_REGISTRIES_JSON")
+);
 
 const statisticsEventSources = parseStatisticsEventSources(
   process.env.STATISTICS_EVENT_SOURCES_JSON
@@ -215,6 +249,12 @@ export const config = {
     dataUrlPrefix: normalizeEnvironmentalHttpsUrl(
       process.env.ENVIRONMENTAL_SCENARIO_DATA_URL_PREFIX,
       { container: true }
+    ),
+    registries: environmentalRegistries,
+    minDonorsPerRoute: integerEnv(
+      "ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE",
+      3,
+      { min: 3 }
     ),
     maxBytes: integerEnv("ENVIRONMENTAL_SCENARIO_MAX_BYTES", 2_097_152, {
       min: 1024,

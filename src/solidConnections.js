@@ -760,10 +760,30 @@ export async function saveHomeAssistantEntitySnapshots(
   return { documentUrl, count: cleanedEntities.length, observedAt };
 }
 
+const mapWithBoundedConcurrency = async (items, concurrency, action) => {
+  const values = [...items];
+  const results = new Array(values.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(
+    values.length,
+    Math.max(1, Math.min(16, Math.floor(Number(concurrency) || 1)))
+  );
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < values.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await action(values[index], index);
+      }
+    })
+  );
+  return results;
+};
+
 export async function listRegistryMembers(
   containerUrl,
   fetch,
-  { onEntryError } = {}
+  { onEntryError, concurrency = 1 } = {}
 ) {
   const safeContainer = normalizeSafeStatisticsContainerUrl(containerUrl);
   if (!safeContainer) throw new UnsafeStatisticsUrlError();
@@ -822,11 +842,16 @@ export async function listRegistryMembers(
   getThingAll(dataset, { acceptBlankNodes: true }).forEach((thing) => {
     getUrlAll(thing, LDP_CONTAINS).forEach((url) => containedResources.add(url));
   });
-  for (const resourceUrl of containedResources) {
-    if (resourceUrl.endsWith("/")) continue;
+  const resourceUrls = [...containedResources].filter(
+    (resourceUrl) => !resourceUrl.endsWith("/")
+  );
+  const discoveredMembers = await mapWithBoundedConcurrency(
+    resourceUrls,
+    concurrency,
+    async (resourceUrl) => {
     if (!isSafeDirectEntry(resourceUrl)) {
       reportEntryError("registry-entry-unsafe-reference");
-      continue;
+      return "";
     }
     try {
       const memberDataset = await getSolidDataset(resourceUrl, { fetch });
@@ -838,17 +863,21 @@ export async function listRegistryMembers(
       const canonicalMemberWebId = memberWebId
         ? canonicalizeRegistryMemberWebId(memberWebId)
         : "";
-      if (canonicalMemberWebId) {
-        members.add(canonicalMemberWebId);
-      } else if (memberWebId) {
+      if (!canonicalMemberWebId && memberWebId) {
         reportEntryError("registry-entry-unsafe-member");
       } else {
-        reportEntryError("registry-entry-missing-member");
+        if (!canonicalMemberWebId) {
+          reportEntryError("registry-entry-missing-member");
+        }
       }
+      return canonicalMemberWebId;
     } catch {
       // A malformed registry entry must not make the whole registry unavailable.
       reportEntryError("registry-entry-unreadable");
+      return "";
     }
-  }
+    }
+  );
+  discoveredMembers.filter(Boolean).forEach((member) => members.add(member));
   return Array.from(members);
 }

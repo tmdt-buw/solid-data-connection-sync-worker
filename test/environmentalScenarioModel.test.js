@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  aggregateEnvironmentalContributions,
+  aggregateGeometryRevision,
+  canonicalizeEnvironmentalTrack,
   haversineMeters,
+  limitPublicEnvironmentalRoutes,
   parseEnvironmentalScenarioBundle,
 } from "../src/environmentalScenarioModel.js";
 
@@ -209,4 +213,187 @@ test("scenario validation rejects invalid duration provenance and oversized inpu
       }),
     /invalid/i
   );
+});
+
+test("route aggregation is direction independent, donor distinct, and k-anonymous", () => {
+  const forward = parseEnvironmentalScenarioBundle(
+    JSON.stringify(walkingBundle()),
+    { scenarioRunId: RUN_ID }
+  ).activities[0];
+  const reversedBundle = walkingBundle();
+  reversedBundle.geometry.coordinates = reversedBundle.geometry.coordinates.map(
+    (line) => [...line].reverse()
+  );
+  const reversed = parseEnvironmentalScenarioBundle(
+    JSON.stringify(reversedBundle),
+    { scenarioRunId: RUN_ID }
+  ).activities[0];
+
+  assert.equal(
+    canonicalizeEnvironmentalTrack(forward.track).routeKey,
+    canonicalizeEnvironmentalTrack(reversed.track).routeKey
+  );
+  assert.deepEqual(
+    aggregateEnvironmentalContributions(
+      [
+        { contributorKey: "donor-a", activities: [forward, forward] },
+        { contributorKey: "donor-b", activities: [reversed] },
+      ],
+      { minDonorsPerRoute: 3 }
+    ),
+    []
+  );
+
+  const routes = aggregateEnvironmentalContributions(
+    [
+      { contributorKey: "donor-a", activities: [forward, forward] },
+      { contributorKey: "donor-b", activities: [reversed] },
+    ],
+    { minDonorsPerRoute: 2 }
+  );
+  assert.equal(routes.length, 1);
+  assert.equal(routes[0].aggregate.contributorCount, 2);
+  assert.equal(routes[0].aggregate.activityCount, 3);
+  assert.equal(routes[0].aggregate.walking.activityCount, 3);
+  assert.equal(routes[0].aggregate.walking.averageEstimatedSteps, 3000);
+  assert.equal(routes[0].aggregate.cycling, null);
+  assert.equal(routes[0].track.coordinates[0][0][0] <= routes[0].track.coordinates[0][1][0], true);
+  assert.equal(aggregateGeometryRevision(routes).length, 64);
+  const serialized = JSON.stringify(routes);
+  assert.equal(serialized.includes("donor-a"), false);
+  assert.equal(serialized.includes("completedDate"), false);
+  assert.equal(serialized.includes("scenarioRunId"), false);
+  assert.equal(serialized.includes("pod.example"), false);
+});
+
+test("walking pace and cycling speed stay separate inside one route aggregate", () => {
+  const walking = parseEnvironmentalScenarioBundle(
+    JSON.stringify(walkingBundle()),
+    { scenarioRunId: RUN_ID }
+  ).activities[0];
+  const distanceMeters = walking.distanceMeters;
+  const activeMinutes = 10;
+  const cyclingBundle = walkingBundle({
+    activityType: "cycling",
+    activitySummary: {
+      distanceMeters,
+      activeMinutes,
+      durationSource: "default-speed",
+      derivationModel: "solid-tours-demo-v1",
+      averageSpeedKmh: (distanceMeters / 1000) / (activeMinutes / 60),
+    },
+  });
+  const cycling = parseEnvironmentalScenarioBundle(
+    JSON.stringify(cyclingBundle),
+    { scenarioRunId: RUN_ID }
+  ).activities[0];
+  const [route] = aggregateEnvironmentalContributions(
+    [
+      { contributorKey: "walk", activities: [walking] },
+      { contributorKey: "cycle", activities: [cycling] },
+    ],
+    { minDonorsPerRoute: 1 }
+  );
+  assert.equal(route.aggregate.walking.activityCount, 1);
+  assert.equal(route.aggregate.walking.averagePace.unit, "min/km");
+  assert.equal(route.aggregate.cycling.activityCount, 1);
+  assert.equal(route.aggregate.cycling.averageSpeed.unit, "km/h");
+});
+
+test("activity subgroups are suppressed unless they independently reach k", () => {
+  const walking = parseEnvironmentalScenarioBundle(
+    JSON.stringify(walkingBundle()),
+    { scenarioRunId: RUN_ID }
+  ).activities[0];
+  const distanceMeters = walking.distanceMeters;
+  const activeMinutes = 10;
+  const cycling = parseEnvironmentalScenarioBundle(
+    JSON.stringify(
+      walkingBundle({
+        activityType: "cycling",
+        activitySummary: {
+          distanceMeters,
+          activeMinutes,
+          durationSource: "default-speed",
+          derivationModel: "solid-tours-demo-v1",
+          averageSpeedKmh: (distanceMeters / 1000) / (activeMinutes / 60),
+        },
+      })
+    ),
+    { scenarioRunId: RUN_ID }
+  ).activities[0];
+
+  assert.deepEqual(
+    aggregateEnvironmentalContributions(
+      [
+        { contributorKey: "walker", activities: [walking] },
+        { contributorKey: "cyclist-a", activities: [cycling] },
+        { contributorKey: "cyclist-b", activities: [cycling] },
+      ],
+      { minDonorsPerRoute: 3 }
+    ),
+    [],
+    "two cycling donors plus one walking donor must not reveal either subgroup"
+  );
+
+  const [visibleCycling] = aggregateEnvironmentalContributions(
+    [
+      { contributorKey: "walker", activities: [walking] },
+      { contributorKey: "cyclist-a", activities: [cycling] },
+      { contributorKey: "cyclist-b", activities: [cycling] },
+      { contributorKey: "cyclist-c", activities: [cycling] },
+    ],
+    { minDonorsPerRoute: 3 }
+  );
+  assert.equal(visibleCycling.aggregate.contributorCount, 3);
+  assert.equal(visibleCycling.aggregate.activityCount, 3);
+  assert.equal(visibleCycling.aggregate.walking, null);
+  assert.equal(visibleCycling.aggregate.cycling.activityCount, 3);
+});
+
+test("public route output is deterministic and bounded to 100 routes and 20,000 coordinates", () => {
+  const routes = Array.from({ length: 105 }, (_, index) => ({
+    routeKey: `route-${String(index).padStart(3, "0")}`,
+    track: {
+      type: "MultiLineString",
+      coordinates: [
+        Array.from({ length: 200 }, (__, coordinate) => [coordinate, index]),
+      ],
+    },
+    aggregate: { activityCount: 3 },
+  })).reverse();
+  const limited = limitPublicEnvironmentalRoutes(routes);
+  assert.equal(limited.length, 100);
+  assert.equal(limited[0].routeKey, "route-000");
+  assert.equal(limited.at(-1).routeKey, "route-099");
+  assert.equal(
+    limited.reduce(
+      (total, route) => total + route.track.coordinates[0].length,
+      0
+    ),
+    20_000
+  );
+  assert.deepEqual(
+    limitPublicEnvironmentalRoutes([...routes].reverse()),
+    limited,
+    "selection must not depend on fetch completion order"
+  );
+});
+
+test("public route output skips a whole geometry instead of truncating its route key", () => {
+  const tooLarge = {
+    routeKey: "a-too-large",
+    track: {
+      type: "MultiLineString",
+      coordinates: [Array.from({ length: 20_001 }, (_, index) => [index, 0])],
+    },
+  };
+  const small = {
+    routeKey: "b-small",
+    track: {
+      type: "MultiLineString",
+      coordinates: [[[0, 0], [1, 1]]],
+    },
+  };
+  assert.deepEqual(limitPublicEnvironmentalRoutes([small, tooLarge]), [small]);
 });

@@ -42,8 +42,21 @@ export class WorkerDatabase {
         FOREIGN KEY(web_id) REFERENCES participants(web_id)
       );
 
+    `);
+    this.migrateEnvironmentalScenario();
+  }
+
+  migrateEnvironmentalScenario() {
+    const existing = this.db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'environmental_scenario_runs'"
+      )
+      .get();
+    const createV2 = () => this.db.exec(`
       CREATE TABLE IF NOT EXISTS environmental_scenario_runs (
-        scenario_run_id TEXT PRIMARY KEY,
+        run_key TEXT PRIMARY KEY,
+        donor_key TEXT NOT NULL,
+        scenario_run_id TEXT NOT NULL,
         dataset_identifier TEXT NOT NULL,
         catalog_dataset_url TEXT NOT NULL DEFAULT '',
         distribution_url TEXT NOT NULL,
@@ -62,25 +75,69 @@ export class WorkerDatabase {
         discovered_at TEXT NOT NULL,
         archived_at TEXT NOT NULL DEFAULT '',
         last_error_code TEXT NOT NULL DEFAULT '',
-        updated_at TEXT NOT NULL
+        updated_at TEXT NOT NULL,
+        UNIQUE(donor_key, scenario_run_id)
       );
-
-      CREATE UNIQUE INDEX IF NOT EXISTS environmental_scenario_one_active
-        ON environmental_scenario_runs(active)
+      CREATE UNIQUE INDEX IF NOT EXISTS environmental_scenario_one_active_per_donor
+        ON environmental_scenario_runs(donor_key)
         WHERE active = 1;
+      CREATE TABLE IF NOT EXISTS environmental_scenario_memberships (
+        run_key TEXT NOT NULL,
+        dataspace_id TEXT NOT NULL,
+        active INTEGER NOT NULL DEFAULT 1,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (run_key, dataspace_id),
+        FOREIGN KEY(run_key) REFERENCES environmental_scenario_runs(run_key)
+          ON DELETE CASCADE
+      );
     `);
 
-    const environmentalColumns = new Set(
+    if (!existing) {
+      createV2();
+      return;
+    }
+    const oldColumns = new Set(
       this.db
         .prepare("PRAGMA table_info(environmental_scenario_runs)")
         .all()
         .map((column) => column.name)
     );
-    if (!environmentalColumns.has("source_fingerprint")) {
-      this.db.exec(
-        "ALTER TABLE environmental_scenario_runs ADD COLUMN source_fingerprint TEXT NOT NULL DEFAULT ''"
-      );
+    if (!oldColumns.has("donor_key")) {
+      const fingerprint = oldColumns.has("source_fingerprint")
+        ? "source_fingerprint"
+        : "''";
+      this.db.transaction(() => {
+        this.db.exec("DROP INDEX IF EXISTS environmental_scenario_one_active");
+        this.db.exec("ALTER TABLE environmental_scenario_runs RENAME TO environmental_scenario_runs_legacy");
+        createV2();
+        this.db.exec(`
+          INSERT INTO environmental_scenario_runs (
+            run_key, donor_key, scenario_run_id, dataset_identifier,
+            catalog_dataset_url, distribution_url, published_at, request_id,
+            request_state, request_attempted_at, request_sent_at, request_location,
+            access_state, last_checked_at, last_success_at, source_etag,
+            source_fingerprint, active, discovered_at, archived_at,
+            last_error_code, updated_at
+          )
+          SELECT
+            'legacy:' || scenario_run_id, 'legacy', scenario_run_id,
+            dataset_identifier, catalog_dataset_url, distribution_url, published_at,
+            request_id, request_state, request_attempted_at, request_sent_at,
+            request_location, access_state, last_checked_at, last_success_at,
+            source_etag, ${fingerprint}, active, discovered_at, archived_at,
+            last_error_code, updated_at
+          FROM environmental_scenario_runs_legacy;
+          INSERT INTO environmental_scenario_memberships (
+            run_key, dataspace_id, active, updated_at
+          )
+          SELECT run_key, 'legacy', active, updated_at
+          FROM environmental_scenario_runs;
+          DROP TABLE environmental_scenario_runs_legacy;
+        `);
+      })();
+      return;
     }
+    createV2();
   }
 
   upsertParticipant(input) {
@@ -232,10 +289,19 @@ export class WorkerDatabase {
   }
 
   activateEnvironmentalRun(input) {
+    const donorKey = String(input.donorKey || "legacy");
+    const runKey = `${donorKey}:${input.scenarioRunId}`;
+    const dataspaceIds = [...new Set(
+      (input.dataspaceIds?.length ? input.dataspaceIds : ["legacy"])
+        .map((value) => String(value || "").trim())
+        .filter(Boolean)
+    )];
     const activate = this.db.transaction(() => {
       const current = this.db
-        .prepare("SELECT * FROM environmental_scenario_runs WHERE active = 1")
-        .get();
+        .prepare(
+          "SELECT * FROM environmental_scenario_runs WHERE donor_key = ? AND active = 1"
+        )
+        .get(donorKey);
       if (current?.scenario_run_id === input.scenarioRunId) {
         if (
           current.distribution_url !== input.distributionUrl ||
@@ -245,14 +311,39 @@ export class WorkerDatabase {
         ) {
           throw new Error("Active environmental scenario marker changed.");
         }
-        return { outcome: "active", run: this.mapEnvironmentalRun(current) };
+        // Registry memberships may change while a marker is still visible. They
+        // are allowed to follow discovery only until the one-shot access request
+        // is claimed. Afterwards the request and every cached contribution stay
+        // bound to the exact dataspaces the donor consented to.
+        if (current.request_state === "not-requested") {
+          this.replaceEnvironmentalMemberships(current.run_key, dataspaceIds, true);
+        }
+        return {
+          outcome: "active",
+          run: this.getEnvironmentalRun(input.scenarioRunId, donorKey),
+        };
+      }
+
+      // A UUID migrated from the original single-donor implementation must not
+      // be requested again merely because registry discovery now assigns the
+      // same marker to a hashed donor key. UUID-v4 run ids are globally unique,
+      // so treating this as a replay is the safest compatible behaviour.
+      if (donorKey !== "legacy") {
+        const legacy = this.db
+          .prepare(
+            "SELECT * FROM environmental_scenario_runs WHERE donor_key = 'legacy' AND scenario_run_id = ?"
+          )
+          .get(input.scenarioRunId);
+        if (legacy) {
+          return { outcome: "replay", run: this.mapEnvironmentalRun(legacy) };
+        }
       }
 
       const existing = this.db
         .prepare(
-          "SELECT * FROM environmental_scenario_runs WHERE scenario_run_id = ?"
+          "SELECT * FROM environmental_scenario_runs WHERE donor_key = ? AND scenario_run_id = ?"
         )
-        .get(input.scenarioRunId);
+        .get(donorKey, input.scenarioRunId);
       if (existing) {
         return { outcome: "replay", run: this.mapEnvironmentalRun(existing) };
       }
@@ -267,14 +358,17 @@ export class WorkerDatabase {
                 access_state = 'archived',
                 last_error_code = 'superseded',
                 updated_at = ?
-            WHERE scenario_run_id = ?
+            WHERE run_key = ?
           `)
-          .run(now, now, current.scenario_run_id);
+          .run(now, now, current.run_key);
+        this.replaceEnvironmentalMemberships(current.run_key, [], false);
       }
 
       this.db
         .prepare(`
           INSERT INTO environmental_scenario_runs (
+            run_key,
+            donor_key,
             scenario_run_id,
             dataset_identifier,
             catalog_dataset_url,
@@ -287,9 +381,11 @@ export class WorkerDatabase {
             discovered_at,
             updated_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, 'not-requested', 'checking', 1, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'not-requested', 'checking', 1, ?, ?)
         `)
         .run(
+          runKey,
+          donorKey,
           input.scenarioRunId,
           input.datasetIdentifier,
           input.catalogDatasetUrl || "",
@@ -299,32 +395,75 @@ export class WorkerDatabase {
           now,
           now
         );
+      this.replaceEnvironmentalMemberships(runKey, dataspaceIds, true);
 
       return {
         outcome: "created",
-        run: this.getActiveEnvironmentalRun(),
+        run: this.getActiveEnvironmentalRun(donorKey),
       };
     });
     return activate();
   }
 
-  getActiveEnvironmentalRun() {
-    const row = this.db
-      .prepare("SELECT * FROM environmental_scenario_runs WHERE active = 1")
-      .get();
-    return row ? this.mapEnvironmentalRun(row) : null;
+  replaceEnvironmentalMemberships(runKey, dataspaceIds, active = true) {
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        "UPDATE environmental_scenario_memberships SET active = 0, updated_at = ? WHERE run_key = ?"
+      )
+      .run(now, runKey);
+    const insert = this.db.prepare(`
+      INSERT INTO environmental_scenario_memberships (
+        run_key, dataspace_id, active, updated_at
+      ) VALUES (?, ?, ?, ?)
+      ON CONFLICT(run_key, dataspace_id) DO UPDATE SET
+        active = excluded.active,
+        updated_at = excluded.updated_at
+    `);
+    for (const dataspaceId of dataspaceIds) {
+      insert.run(runKey, dataspaceId, active ? 1 : 0, now);
+    }
   }
 
-  getEnvironmentalRun(scenarioRunId) {
+  getEnvironmentalMemberships(runKey, { activeOnly = true } = {}) {
+    const rows = this.db
+      .prepare(`
+        SELECT dataspace_id FROM environmental_scenario_memberships
+        WHERE run_key = ? ${activeOnly ? "AND active = 1" : ""}
+        ORDER BY dataspace_id
+      `)
+      .all(runKey);
+    return rows.map((row) => row.dataspace_id);
+  }
+
+  getActiveEnvironmentalRun(donorKey = "legacy") {
     const row = this.db
       .prepare(
-        "SELECT * FROM environmental_scenario_runs WHERE scenario_run_id = ?"
+        "SELECT * FROM environmental_scenario_runs WHERE donor_key = ? AND active = 1"
       )
-      .get(scenarioRunId);
+      .get(donorKey);
     return row ? this.mapEnvironmentalRun(row) : null;
   }
 
-  archiveActiveEnvironmentalRun(errorCode = "reset") {
+  listActiveEnvironmentalRuns() {
+    return this.db
+      .prepare(
+        "SELECT * FROM environmental_scenario_runs WHERE active = 1 ORDER BY donor_key"
+      )
+      .all()
+      .map((row) => this.mapEnvironmentalRun(row));
+  }
+
+  getEnvironmentalRun(scenarioRunId, donorKey = "legacy") {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM environmental_scenario_runs WHERE donor_key = ? AND scenario_run_id = ?"
+      )
+      .get(donorKey, scenarioRunId);
+    return row ? this.mapEnvironmentalRun(row) : null;
+  }
+
+  archiveActiveEnvironmentalRun(errorCode = "reset", donorKey = "legacy") {
     const now = new Date().toISOString();
     const result = this.db
       .prepare(`
@@ -334,31 +473,71 @@ export class WorkerDatabase {
             access_state = 'archived',
             last_error_code = ?,
             updated_at = ?
-        WHERE active = 1
+        WHERE donor_key = ? AND active = 1
       `)
-      .run(now, errorCode, now);
+      .run(now, errorCode, now, donorKey);
+    if (result.changes) {
+      this.db
+        .prepare(`
+          UPDATE environmental_scenario_memberships
+          SET active = 0, updated_at = ?
+          WHERE run_key IN (
+            SELECT run_key FROM environmental_scenario_runs
+            WHERE donor_key = ? AND active = 0
+          )
+        `)
+        .run(now, donorKey);
+    }
     return result.changes > 0;
   }
 
-  claimEnvironmentalRequest(scenarioRunId, attemptedAt) {
-    const result = this.db
-      .prepare(`
-        UPDATE environmental_scenario_runs
-        SET request_state = 'sending',
-            request_attempted_at = ?,
-            updated_at = ?
-        WHERE scenario_run_id = ?
-          AND active = 1
-          AND request_state = 'not-requested'
-      `)
-      .run(attemptedAt, attemptedAt, scenarioRunId);
-    return result.changes === 1;
+  claimEnvironmentalRequest(
+    scenarioRunId,
+    attemptedAt,
+    donorKey = "legacy",
+    dataspaceIds
+  ) {
+    const claim = this.db.transaction(() => {
+      const result = this.db
+        .prepare(`
+          UPDATE environmental_scenario_runs
+          SET request_state = 'sending',
+              request_attempted_at = ?,
+              updated_at = ?
+          WHERE donor_key = ?
+            AND scenario_run_id = ?
+            AND active = 1
+            AND request_state = 'not-requested'
+        `)
+        .run(attemptedAt, attemptedAt, donorKey, scenarioRunId);
+      if (result.changes !== 1) return false;
+
+      if (Array.isArray(dataspaceIds)) {
+        const row = this.db
+          .prepare(
+            "SELECT run_key FROM environmental_scenario_runs WHERE donor_key = ? AND scenario_run_id = ?"
+          )
+          .get(donorKey, scenarioRunId);
+        const frozenIds = [...new Set(
+          dataspaceIds
+            .map((value) => String(value || "").trim())
+            .filter(Boolean)
+        )].sort();
+        if (!row || !frozenIds.length) {
+          throw new Error("Environmental scenario memberships cannot be frozen.");
+        }
+        this.replaceEnvironmentalMemberships(row.run_key, frozenIds, true);
+      }
+      return true;
+    });
+    return claim();
   }
 
-  updateEnvironmentalRun(scenarioRunId, patch = {}) {
-    const current = this.getEnvironmentalRun(scenarioRunId);
+  updateEnvironmentalRun(scenarioRunId, patch = {}, donorKey = "legacy") {
+    const current = this.getEnvironmentalRun(scenarioRunId, donorKey);
     if (!current) return null;
     const next = {
+      donorKey,
       scenarioRunId,
       requestState: patch.requestState ?? current.requestState,
       requestAttemptedAt:
@@ -388,14 +567,16 @@ export class WorkerDatabase {
             source_fingerprint = @sourceFingerprint,
             last_error_code = @lastErrorCode,
             updated_at = @updatedAt
-        WHERE scenario_run_id = @scenarioRunId
+        WHERE donor_key = @donorKey AND scenario_run_id = @scenarioRunId
       `)
       .run(next);
-    return this.getEnvironmentalRun(scenarioRunId);
+    return this.getEnvironmentalRun(scenarioRunId, donorKey);
   }
 
   mapEnvironmentalRun(row) {
     return {
+      runKey: row.run_key,
+      donorKey: row.donor_key,
       scenarioRunId: row.scenario_run_id,
       datasetIdentifier: row.dataset_identifier,
       catalogDatasetUrl: row.catalog_dataset_url || "",
@@ -415,6 +596,7 @@ export class WorkerDatabase {
       discoveredAt: row.discovered_at,
       archivedAt: row.archived_at || "",
       lastErrorCode: row.last_error_code || "",
+      dataspaceIds: this.getEnvironmentalMemberships(row.run_key),
       updatedAt: row.updated_at,
     };
   }

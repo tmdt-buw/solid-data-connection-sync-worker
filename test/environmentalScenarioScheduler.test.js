@@ -20,7 +20,7 @@ const responseAt = (url, body, init) => {
   return response;
 };
 
-function activityBundle() {
+function activityBundle(runId = RUN_ID, { reverse = false } = {}) {
   const longitude = Number(
     ((2250 / 6_371_000) * (180 / Math.PI)).toFixed(6)
   );
@@ -44,7 +44,7 @@ function activityBundle() {
     },
     geometry: {
       type: "MultiLineString",
-      coordinates: [[[0, 0], [longitude, 0]]],
+      coordinates: [reverse ? [[longitude, 0], [0, 0]] : [[0, 0], [longitude, 0]]],
     },
   }, {
     type: "Feature",
@@ -61,7 +61,7 @@ function activityBundle() {
     },
     geometry: {
       type: "MultiLineString",
-      coordinates: [[[0, 0], [cyclingLongitude, 0]]],
+      coordinates: [reverse ? [[cyclingLongitude, 0], [0, 0]] : [[0, 0], [cyclingLongitude, 0]]],
     },
   }];
   return JSON.stringify({
@@ -69,7 +69,7 @@ function activityBundle() {
     properties: {
       schemaVersion: "3.0",
       source: "solid-tours",
-      scenarioRunId: RUN_ID,
+      scenarioRunId: runId,
       donationScope: "all-completed-activities",
       activityCount: features.length,
     },
@@ -86,6 +86,157 @@ const publishedMarker = () => ({
   catalogDatasetUrl: "https://pod.example/catalog/activity.ttl#it",
   distributionUrl: ACTIVITY_URL,
   publishedAt: "2026-08-20T12:00:00.000Z",
+});
+
+test("multi-donor scheduler aggregates reversed routes and revokes one donor only", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "environmental-multi-scheduler-"));
+  const store = new WorkerDatabase(join(directory, "worker.sqlite"));
+  const runA = "123e4567-e89b-42d3-a456-426614174030";
+  const runB = "123e4567-e89b-42d3-a456-426614174031";
+  const source = (name, donorKey, runId) => ({
+    donorKey,
+    ownerWebId: `https://pod.example/${name}/profile/card#me`,
+    markerUrl: `https://pod.example/${name}/solid-tours/public/current-run.json`,
+    dataUrlPrefix: `https://pod.example/${name}/solid-tours/runs/`,
+    dataspaceIds: ["test"],
+    runId,
+  });
+  const sourceA = source("alice", "donor-a", runA);
+  const sourceB = source("bob", "donor-b", runB);
+  const activityUrl = (item) =>
+    `${item.dataUrlPrefix}${item.runId}/activity.geojson`;
+  const markerFor = (item) => ({
+    schemaVersion: 1,
+    source: "solid-tours",
+    status: "published",
+    scenarioRunId: item.runId,
+    datasetIdentifier: `solid-tours-activity-${item.runId}`,
+    catalogDatasetUrl: `https://pod.example/catalog/${item.donorKey}.ttl#it`,
+    distributionUrl: activityUrl(item),
+    publishedAt: "2026-08-20T12:00:00.000Z",
+  });
+  const grants = new Map([["donor-a", false], ["donor-b", false]]);
+  let posts = 0;
+  const byActivityUrl = new Map([
+    [activityUrl(sourceA), sourceA],
+    [activityUrl(sourceB), sourceB],
+  ]);
+  const byMarkerUrl = new Map([
+    [sourceA.markerUrl, sourceA],
+    [sourceB.markerUrl, sourceB],
+  ]);
+
+  const publicFetch = async (input, init = {}) => {
+    const url = String(input);
+    const markerSource = byMarkerUrl.get(url);
+    if (markerSource) {
+      return responseAt(url, JSON.stringify(markerFor(markerSource)), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    if (byActivityUrl.has(url) && init.method === "GET") {
+      return responseAt(url, "", { status: 403 });
+    }
+    throw new Error(`Unexpected public fetch: ${init.method} ${url}`);
+  };
+  const serviceFetch = async (input, init = {}) => {
+    const url = String(input).split("#", 1)[0];
+    const activitySource = byActivityUrl.get(url);
+    if (activitySource) {
+      if (!grants.get(activitySource.donorKey)) {
+        return responseAt(url, "", { status: 403 });
+      }
+      if (init.headers?.["If-None-Match"] === `"${activitySource.donorKey}"`) {
+        return responseAt(url, null, { status: 304 });
+      }
+      return responseAt(
+        url,
+        activityBundle(activitySource.runId, {
+          reverse: activitySource.donorKey === "donor-b",
+        }),
+        {
+          status: 200,
+          headers: {
+            "Content-Type": "application/geo+json",
+            ETag: `"${activitySource.donorKey}"`,
+          },
+        }
+      );
+    }
+    for (const item of [sourceA, sourceB]) {
+      if (url === item.ownerWebId.split("#", 1)[0]) {
+        return responseAt(
+          url,
+          `@prefix ldp: <http://www.w3.org/ns/ldp#> .\n<${item.ownerWebId}> ldp:inbox <https://pod.example/${item.donorKey}/inbox/> .`,
+          { status: 200, headers: { "Content-Type": "text/turtle" } }
+        );
+      }
+      if (url === `https://pod.example/${item.donorKey}/inbox/`) {
+        posts += 1;
+        return responseAt(url, "", { status: 201 });
+      }
+    }
+    throw new Error(`Unexpected service fetch: ${init.method} ${url}`);
+  };
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store,
+    authManager: { runWithServiceFetch: (action) => action(serviceFetch, "service") },
+    scenarioConfig: {
+      enabled: true,
+      pollSeconds: 30,
+      registries: [{ id: "test", url: "https://registry.example/members/" }],
+      minDonorsPerRoute: 2,
+      maxBytes: 2_097_152,
+      requestTimeoutMs: 1000,
+    },
+    workerIdentity: {
+      webId: "https://pod.example/worker/profile/card#me",
+      oidcIssuer: "https://pod.example/",
+      clientId: "client",
+      clientSecret: "secret",
+    },
+    publicFetch,
+  });
+  scheduler.discoverSources = async () => ({
+    sources: new Map([[sourceA.donorKey, sourceA], [sourceB.donorKey, sourceB]]),
+    complete: true,
+  });
+
+  try {
+    await scheduler.run();
+    assert.equal(posts, 2);
+    const belowThreshold = scheduler.getPublicState("test");
+    assert.equal(belowThreshold.status, "idle");
+    assert.equal(belowThreshold.routes, null);
+    grants.set("donor-a", true);
+    grants.set("donor-b", true);
+    await scheduler.run();
+    const ready = scheduler.getPublicState("test");
+    assert.equal(ready.status, "ready");
+    assert.equal(ready.routes.length, 2);
+    assert.equal(ready.routes.every((route) => route.aggregate.contributorCount === 2), true);
+    const serialized = JSON.stringify(ready);
+    for (const secret of ["alice", "bob", "donor-a", "donor-b", runA, runB, "pod.example"]) {
+      assert.equal(serialized.includes(secret), false, secret);
+    }
+    const invalidPartition = scheduler.getPublicState("__proto__");
+    assert.equal(invalidPartition.schemaVersion, 2);
+    assert.equal(invalidPartition.status, "idle");
+    assert.equal(invalidPartition.routes, null);
+
+    grants.set("donor-a", false);
+    await scheduler.run();
+    const afterRevoke = scheduler.getPublicState("test");
+    assert.equal(afterRevoke.status, "idle");
+    assert.equal(afterRevoke.routes, null);
+    assert.equal(store.getActiveEnvironmentalRun("donor-a").accessState, "revoked");
+    assert.equal(store.getActiveEnvironmentalRun("donor-b").accessState, "ready");
+    assert.equal(posts, 2, "a donor/run receives at most one request");
+  } finally {
+    store.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("scheduler posts once, publishes after ACL grant, and clears on revoke/reset", async () => {
@@ -177,6 +328,7 @@ test("scheduler posts once, publishes after ACL grant, and clears on revoke/rese
       dataUrlPrefix: DATA_PREFIX,
       maxBytes: 2_097_152,
       requestTimeoutMs: 1000,
+      minDonorsPerRoute: 1,
     },
     workerIdentity: {
       webId: "https://pod.example/worker/profile/card#me",
@@ -200,10 +352,16 @@ test("scheduler posts once, publishes after ACL grant, and clears on revoke/rese
     await scheduler.run();
     const ready = scheduler.getPublicState();
     assert.equal(ready.status, "ready");
-    assert.equal(ready.activities.length, 2);
-    assert.equal(ready.track.type, "MultiLineString");
-    assert.equal(ready.activitySummary.estimatedSteps, 3000);
-    assert.equal(ready.activitySummary.notice, "derived-not-measured");
+    assert.equal(ready.schemaVersion, 2);
+    assert.equal(ready.routes.length, 2);
+    assert.equal(ready.routes[0].track.type, "MultiLineString");
+    assert.equal(
+      ready.routes.some(
+        (route) => route.aggregate.walking?.averageEstimatedSteps === 3000
+      ),
+      true
+    );
+    assert.equal(ready.routes[0].aggregate.notice, "derived-not-measured");
     const serialized = JSON.stringify(ready);
     assert.equal(serialized.includes("private tour name"), false);
     assert.equal(serialized.includes(ACTIVITY_URL), false);
@@ -239,9 +397,7 @@ test("scheduler posts once, publishes after ACL grant, and clears on revoke/rese
     await restartedScheduler.run();
     const revoked = restartedScheduler.getPublicState();
     assert.equal(revoked.status, "revoked");
-    assert.equal(revoked.activities, null);
-    assert.equal(revoked.track, null);
-    assert.equal(revoked.activitySummary, null);
+    assert.equal(revoked.routes, null);
     assert.equal(inboxPosts, 1);
 
     marker = {
@@ -280,6 +436,7 @@ test("scheduler refuses a scenario resource that is anonymously readable", async
       dataUrlPrefix: DATA_PREFIX,
       maxBytes: 2_097_152,
       requestTimeoutMs: 1000,
+      minDonorsPerRoute: 1,
     },
     workerIdentity: {
       webId: "https://pod.example/worker/profile/card#me",
@@ -307,9 +464,7 @@ test("scheduler refuses a scenario resource that is anonymously readable", async
     await scheduler.run();
     const state = scheduler.getPublicState();
     assert.equal(state.status, "invalid");
-    assert.equal(state.activities, null);
-    assert.equal(state.track, null);
-    assert.equal(state.activitySummary, null);
+    assert.equal(state.routes, null);
     assert.equal(serviceCalls, 0);
     assert.equal(store.getActiveEnvironmentalRun().requestState, "not-requested");
   } finally {

@@ -101,6 +101,7 @@ test("access request identifies Environmental Monitoring and requests read only"
     requestId: "00000000-0000-4000-8000-000000000002",
     workerWebId: "https://pod.example/worker/profile/card#me",
     createdAt: "2026-08-20T12:01:00.000Z",
+    dataspaceIds: ["test2", "test", "test"],
   });
 
   assert.match(turtle, /sdm:applicationName "Environmental Monitoring"/);
@@ -109,8 +110,11 @@ test("access request identifies Environmental Monitoring and requests read only"
   assert.match(turtle, /sdm:dataCategory "route-and-derived-activity-summary"/);
   assert.match(turtle, /sdm:outputVisibility "public"/);
   assert.match(turtle, /sdm:datasetTitle "Completed Solid Tours activities"/);
-  assert.match(turtle, /completed routes and derived activity summaries/);
+  assert.match(turtle, /anonymous public route aggregate/);
   assert.match(turtle, /sdm:catalogDatasetUrl/);
+  assert.equal((turtle.match(/sdm:dataspaceId/g) || []).length, 2);
+  assert.match(turtle, /sdm:dataspaceId "test"/);
+  assert.match(turtle, /sdm:dataspaceId "test2"/);
   assert.equal(/acl:(?:Write|Append|Control)/.test(turtle), false);
   assert.equal(turtle.includes("requesterEmail"), false);
 });

@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 
 const MAX_COORDINATE_POINTS = 20_000;
 const MAX_ACTIVITIES = 100;
+export const MAX_PUBLIC_ENVIRONMENTAL_ROUTES = 100;
+export const MAX_PUBLIC_ENVIRONMENTAL_COORDINATES = 20_000;
 const WALKING_STEP_LENGTH_METERS = 0.75;
 const ALLOWED_DURATION_SOURCES = new Set([
   "osrm",
@@ -103,6 +105,7 @@ function normalizeActivity(feature, coordinateBudget) {
       feature.properties,
       normalizedGeometry.distanceMeters
     ),
+    distanceMeters: normalizedGeometry.distanceMeters,
   };
 }
 
@@ -282,4 +285,264 @@ export function scenarioRevision(scenarioRunId, fingerprint) {
   return createHash("sha256")
     .update(`${scenarioRunId}\n${fingerprint}`)
     .digest("hex");
+}
+
+const canonicalCoordinate = ([longitude, latitude]) => [
+  rounded(longitude, 5),
+  rounded(latitude, 5),
+];
+
+const compareSerialized = (left, right) => {
+  const leftValue = JSON.stringify(left);
+  const rightValue = JSON.stringify(right);
+  if (leftValue < rightValue) return -1;
+  if (leftValue > rightValue) return 1;
+  return 0;
+};
+
+/**
+ * Produces a stable, privacy-sanitised route representation for grouping.
+ * Direction and MultiLineString segment order do not influence the result.
+ */
+export function canonicalizeEnvironmentalTrack(track) {
+  if (
+    !track ||
+    track.type !== "MultiLineString" ||
+    !Array.isArray(track.coordinates) ||
+    !track.coordinates.length
+  ) {
+    invalid("invalid-geometry");
+  }
+
+  const lines = track.coordinates.map((line) => {
+    if (!Array.isArray(line) || line.length < 2) invalid("invalid-geometry-segment");
+    const deduplicated = [];
+    for (const rawCoordinate of line) {
+      const coordinate = canonicalCoordinate(normalizeCoordinate(rawCoordinate));
+      const previous = deduplicated.at(-1);
+      if (!previous || previous[0] !== coordinate[0] || previous[1] !== coordinate[1]) {
+        deduplicated.push(coordinate);
+      }
+    }
+    if (deduplicated.length < 2) invalid("invalid-geometry-segment");
+    const reversed = [...deduplicated].reverse();
+    return compareSerialized(deduplicated, reversed) <= 0
+      ? deduplicated
+      : reversed;
+  });
+  lines.sort(compareSerialized);
+  const trackGeometry = { type: "MultiLineString", coordinates: lines };
+  const routeKey = createHash("sha256")
+    .update(JSON.stringify(lines))
+    .digest("hex");
+  return { routeKey, track: trackGeometry };
+}
+
+const average = (total, count, digits = 1) =>
+  count ? rounded(total / count, digits) : 0;
+
+/**
+ * Aggregates already validated in-memory donor contributions. Identity and
+ * source locations are intentionally consumed only as grouping keys and are
+ * never copied into the public result.
+ */
+export function aggregateEnvironmentalContributions(
+  contributions,
+  { minDonorsPerRoute = 3 } = {}
+) {
+  const groups = new Map();
+  for (const contribution of contributions || []) {
+    const contributorKey = String(contribution?.contributorKey || "").trim();
+    if (!contributorKey) continue;
+    for (const activity of contribution.activities || []) {
+      let canonical;
+      try {
+        canonical = canonicalizeEnvironmentalTrack(activity.track);
+      } catch {
+        // A route that collapses completely at five-decimal precision cannot
+        // form a stable public group and is therefore suppressed.
+        continue;
+      }
+      let group = groups.get(canonical.routeKey);
+      if (!group) {
+        group = {
+          routeKey: canonical.routeKey,
+          track: canonical.track,
+          contributorKeys: new Set(),
+          activityCount: 0,
+          distanceMetersTotal: 0,
+          walking: {
+            count: 0,
+            minutes: 0,
+            distanceMeters: 0,
+            estimatedSteps: 0,
+            contributorKeys: new Set(),
+          },
+          cycling: {
+            count: 0,
+            minutes: 0,
+            distanceMeters: 0,
+            contributorKeys: new Set(),
+          },
+        };
+        groups.set(canonical.routeKey, group);
+      }
+      const distanceMeters = Number(activity.distanceMeters);
+      if (!Number.isFinite(distanceMeters) || distanceMeters <= 0) continue;
+      group.contributorKeys.add(contributorKey);
+      group.activityCount += 1;
+      group.distanceMetersTotal += distanceMeters;
+      const summary = activity.activitySummary;
+      if (summary?.activityType === "walking") {
+        group.walking.contributorKeys.add(contributorKey);
+        group.walking.count += 1;
+        group.walking.minutes += summary.activeMinutes;
+        group.walking.distanceMeters += distanceMeters;
+        group.walking.estimatedSteps += summary.estimatedSteps;
+      } else if (summary?.activityType === "cycling") {
+        group.cycling.contributorKeys.add(contributorKey);
+        group.cycling.count += 1;
+        group.cycling.minutes += summary.activeMinutes;
+        group.cycling.distanceMeters += distanceMeters;
+      }
+    }
+  }
+
+  const threshold = Math.max(1, Number(minDonorsPerRoute) || 3);
+  return [...groups.values()]
+    .filter(
+      (group) =>
+        group.contributorKeys.size >= threshold &&
+        (group.walking.contributorKeys.size >= threshold ||
+          group.cycling.contributorKeys.size >= threshold)
+    )
+    .sort((left, right) => left.routeKey.localeCompare(right.routeKey))
+    .map((group) => {
+      const walkingVisible = group.walking.contributorKeys.size >= threshold;
+      const cyclingVisible = group.cycling.contributorKeys.size >= threshold;
+      const walking = walkingVisible
+        ? {
+            activityCount: group.walking.count,
+            averageActiveMinutes: average(
+              group.walking.minutes,
+              group.walking.count
+            ),
+            averagePace: {
+              value: rounded(
+                group.walking.minutes / (group.walking.distanceMeters / 1000),
+                1
+              ),
+              unit: "min/km",
+            },
+            averageEstimatedSteps: Math.round(
+              group.walking.estimatedSteps / group.walking.count / 100
+            ) * 100,
+          }
+        : null;
+      const cycling = cyclingVisible
+        ? {
+            activityCount: group.cycling.count,
+            averageActiveMinutes: average(
+              group.cycling.minutes,
+              group.cycling.count
+            ),
+            averageSpeed: {
+              value: rounded(
+                (group.cycling.distanceMeters / 1000) /
+                  (group.cycling.minutes / 60),
+                1
+              ),
+              unit: "km/h",
+            },
+          }
+        : null;
+      const visibleContributors = new Set([
+        ...(walkingVisible ? group.walking.contributorKeys : []),
+        ...(cyclingVisible ? group.cycling.contributorKeys : []),
+      ]);
+      const visibleActivityCount =
+        (walkingVisible ? group.walking.count : 0) +
+        (cyclingVisible ? group.cycling.count : 0);
+      const visibleDistanceMeters =
+        (walkingVisible ? group.walking.distanceMeters : 0) +
+        (cyclingVisible ? group.cycling.distanceMeters : 0);
+      return {
+        routeKey: group.routeKey,
+        track: group.track,
+        aggregate: {
+          contributorCount: visibleContributors.size,
+          activityCount: visibleActivityCount,
+          distanceKm: rounded(
+            visibleDistanceMeters / visibleActivityCount / 1000,
+            1
+          ),
+          walking,
+          cycling,
+          notice: "derived-not-measured",
+        },
+      };
+    });
+}
+
+export function aggregateRevision(routes) {
+  return createHash("sha256").update(JSON.stringify(routes || [])).digest("hex");
+}
+
+export function aggregateGeometryRevision(routes) {
+  return createHash("sha256")
+    .update(
+      JSON.stringify(
+        (routes || []).map(({ routeKey, track }) => ({ routeKey, track }))
+      )
+    )
+    .digest("hex");
+}
+
+const publicTrackCoordinateCount = (track) =>
+  Array.isArray(track?.coordinates)
+    ? track.coordinates.reduce(
+        (total, line) => total + (Array.isArray(line) ? line.length : 0),
+        0
+      )
+    : 0;
+
+/**
+ * Applies the public API's hard output budget without ever truncating a route
+ * geometry (which would invalidate its route key). Sorting before selection
+ * makes the same aggregate set yield byte-stable output regardless of fetch
+ * completion order.
+ */
+export function limitPublicEnvironmentalRoutes(
+  routes,
+  {
+    maxRoutes = MAX_PUBLIC_ENVIRONMENTAL_ROUTES,
+    maxCoordinates = MAX_PUBLIC_ENVIRONMENTAL_COORDINATES,
+  } = {}
+) {
+  const routeLimit = Math.max(0, Math.floor(Number(maxRoutes) || 0));
+  const coordinateLimit = Math.max(
+    0,
+    Math.floor(Number(maxCoordinates) || 0)
+  );
+  const ordered = [...(Array.isArray(routes) ? routes : [])].sort((left, right) => {
+    const keyOrder = String(left?.routeKey || "").localeCompare(
+      String(right?.routeKey || "")
+    );
+    return keyOrder || JSON.stringify(left).localeCompare(JSON.stringify(right));
+  });
+  const selected = [];
+  let coordinateCount = 0;
+  for (const route of ordered) {
+    if (selected.length >= routeLimit) break;
+    const routeCoordinates = publicTrackCoordinateCount(route?.track);
+    if (
+      routeCoordinates < 2 ||
+      routeCoordinates > coordinateLimit - coordinateCount
+    ) {
+      continue;
+    }
+    selected.push(route);
+    coordinateCount += routeCoordinates;
+  }
+  return selected;
 }

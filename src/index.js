@@ -47,13 +47,17 @@ app.get("/health", (_req, res) => {
   });
 });
 
-app.get("/environmental/scenario", (_req, res) => {
+app.get("/environmental/scenario", (req, res) => {
   res.set({
     "Cache-Control": "no-store",
     Pragma: "no-cache",
     "X-Content-Type-Options": "nosniff",
   });
-  res.json(environmentalScenarioScheduler.getPublicState());
+  res.json(
+    environmentalScenarioScheduler.getPublicState(
+      String(req.query.dataspaceId || "").trim()
+    )
+  );
 });
 
 app.get("/statistics/health", (_req, res) => {

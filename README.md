@@ -60,25 +60,31 @@ POST /participants
 ## Environmental Monitoring scenario
 
 The optional Environmental Monitoring scheduler reuses the worker service WebID
-and OIDC client. Every 30 seconds it checks one fixed public Solid Tours marker.
-For each new `scenarioRunId` it makes at most one custom `sdm:AccessRequest` for
-read-only access to the corresponding restricted activity snapshot. The current
-snapshot can contain up to 100 completed activities in one donation and still
-uses one run ID, one Catalog dataset, one access request, and one read grant. A successful
-authenticated GET, rather than an inbox decision, is the proof that access was
-granted.
+and OIDC client. Every 30 seconds it discovers Solid Tours donors through one or
+more Dataspace registries. For each donor and new `scenarioRunId` it makes at
+most one custom `sdm:AccessRequest` for read-only access to the corresponding
+restricted activity snapshot. A donor who is a member of multiple registries
+still receives only one request; the contribution is associated with every
+matching Dataspace partition. A successful authenticated GET, rather than an
+inbox decision, is the proof that access was granted.
 
 Enable it with:
 
 ```bash
 ENVIRONMENTAL_SCENARIO_ENABLED=true
-ENVIRONMENTAL_SCENARIO_OWNER_WEBID=https://pod.example/hannah/profile/card#me
-ENVIRONMENTAL_SCENARIO_MARKER_URL=https://pod.example/hannah/solid-tours/public/current-run.json
-ENVIRONMENTAL_SCENARIO_DATA_URL_PREFIX=https://pod.example/hannah/solid-tours/runs/
+ENVIRONMENTAL_SCENARIO_REGISTRIES_JSON=[{"id":"test","label":"Test","url":"https://pod.example/registries/test/"}]
+ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE=3
 ENVIRONMENTAL_SCENARIO_POLL_SECONDS=30
 ENVIRONMENTAL_SCENARIO_MAX_BYTES=2097152
 ENVIRONMENTAL_SCENARIO_REQUEST_TIMEOUT_MS=20000
 ```
+
+When `ENVIRONMENTAL_SCENARIO_REGISTRIES_JSON` is empty, the scheduler reuses
+`STATISTICS_REGISTRIES_JSON`. If neither contains registries, the previous
+single-source `ENVIRONMENTAL_SCENARIO_OWNER_WEBID`,
+`ENVIRONMENTAL_SCENARIO_MARKER_URL`, and
+`ENVIRONMENTAL_SCENARIO_DATA_URL_PREFIX` settings remain a deployment-compatible
+legacy fallback.
 
 The marker is a small public JSON document:
 
@@ -130,15 +136,16 @@ The same-origin dashboard endpoint is:
 
 ```bash
 GET /environmental/scenario
+GET /environmental/scenario?dataspaceId=test
 ```
 
-Before consent, after revocation, and during failures it returns
-`activities: null`, `track: null`, and `activitySummary: null`. Once access is
-granted, `activities` contains every validated item as
-`{ track, activitySummary }`. The top-level `track` and `activitySummary` remain
-deprecated aliases for the first item so existing single-route consumers keep
-working during migration. Pod URLs, WebIDs, request IDs, raw properties, and
-internal errors are never returned. Responses use
+The schema-v2 response exposes `routes: null` unless its status is `ready`.
+Ready responses may contain an empty array when no route reaches the configured
+minimum number of distinct donors. Matching routes are grouped by a SHA-256 key
+over coordinates rounded to five decimals, with adjacent duplicates removed
+and direction plus segment order canonicalised. Walking pace and cycling speed
+are aggregated separately. Completion dates, Pod URLs, WebIDs, run IDs, request
+IDs, raw properties, and internal errors are never returned. Responses use
 `Cache-Control: no-store`. Raw activity data and sanitized output are not stored
 in SQLite; only request and access status are durable.
 

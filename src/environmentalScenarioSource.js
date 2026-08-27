@@ -175,6 +175,7 @@ export function buildEnvironmentalAccessRequest({
   requestId,
   workerWebId,
   createdAt,
+  dataspaceIds = [],
 }) {
   const lines = [
     `@prefix sdm: <${SDM_NS}>.`,
@@ -203,9 +204,15 @@ export function buildEnvironmentalAccessRequest({
     `  dct:title "Completed Solid Tours activities";`,
     `  sdm:datasetAccessUrl <${marker.distributionUrl}>;`,
   ];
+  for (const dataspaceId of [...new Set(dataspaceIds)]
+    .map((value) => String(value || "").trim())
+    .filter(Boolean)
+    .sort()) {
+    lines.push(`  sdm:dataspaceId "${escapeTurtleLiteral(dataspaceId)}";`);
+  }
   lines.push(`  sdm:catalogDatasetUrl <${marker.catalogDatasetUrl}>;`);
   lines.push(`  sdm:catalogUrl <${marker.catalogDatasetUrl}>;`);
-  lines.push('  sdm:message "Display the completed routes and derived activity summaries publicly.";');
+  lines.push('  sdm:message "Contribute the completed routes and derived activity summaries to an anonymous public route aggregate.";');
   lines.push("  .");
   return lines.join("\n");
 }

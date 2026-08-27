@@ -1,9 +1,12 @@
-import { randomUUID } from "node:crypto";
-import { config } from "./config.js";
+import { createHash, randomUUID } from "node:crypto";
+import { config, isValidStatisticsEventSourceId } from "./config.js";
 import {
+  aggregateEnvironmentalContributions,
+  aggregateGeometryRevision,
+  aggregateRevision,
   InvalidEnvironmentalScenarioError,
+  limitPublicEnvironmentalRoutes,
   parseEnvironmentalScenarioBundle,
-  scenarioRevision,
 } from "./environmentalScenarioModel.js";
 import {
   buildEnvironmentalAccessRequest,
@@ -15,15 +18,21 @@ import {
   readResponseTextLimited,
   resolveEnvironmentalOwnerInbox,
 } from "./environmentalScenarioSource.js";
+import { listRegistryMembers } from "./solidConnections.js";
+import { discoverMemberResources } from "./statisticsSources.js";
+
+const COMBINED_DATASPACE = "";
+const REGISTRY_DISCOVERY_CONCURRENCY = 4;
+const REGISTRY_ENTRY_CONCURRENCY = 8;
+const PROFILE_DISCOVERY_CONCURRENCY = 8;
 
 const emptyPublicState = (status = "idle", now = new Date()) => ({
-  schemaVersion: 1,
+  schemaVersion: 2,
   revision: null,
+  geometryRevision: null,
   status,
   updatedAt: now.toISOString(),
-  activities: null,
-  track: null,
-  activitySummary: null,
+  routes: null,
 });
 
 class EnvironmentalConfigurationError extends Error {}
@@ -49,6 +58,65 @@ const fetchWithTimeout = async (fetch, url, options, timeoutMs) => {
 };
 
 const isRedirect = (response) => response.status >= 300 && response.status < 400;
+const donorKeyForWebId = (webId) =>
+  createHash("sha256").update(String(webId)).digest("hex");
+
+const mapWithBoundedConcurrency = async (items, concurrency, action) => {
+  const values = [...items];
+  const results = new Array(values.length);
+  let nextIndex = 0;
+  const workerCount = Math.min(
+    values.length,
+    Math.max(1, Math.floor(Number(concurrency) || 1))
+  );
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < values.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        results[index] = await action(values[index], index);
+      }
+    })
+  );
+  return results;
+};
+
+const sourceForMember = (ownerWebId, podRoot, dataspaceIds) => {
+  const root = normalizeEnvironmentalContainerUrl(podRoot);
+  if (!root) return null;
+  const markerUrl = normalizeEnvironmentalResourceUrl(
+    new URL("solid-tours/public/current-run.json", root).href
+  );
+  const dataUrlPrefix = normalizeEnvironmentalContainerUrl(
+    new URL("solid-tours/runs/", root).href
+  );
+  const rootUrl = new URL(root);
+  if (
+    !markerUrl ||
+    !dataUrlPrefix ||
+    new URL(markerUrl).origin !== rootUrl.origin ||
+    new URL(dataUrlPrefix).origin !== rootUrl.origin ||
+    !new URL(markerUrl).pathname.startsWith(rootUrl.pathname) ||
+    !new URL(dataUrlPrefix).pathname.startsWith(rootUrl.pathname)
+  ) {
+    return null;
+  }
+  return {
+    donorKey: donorKeyForWebId(ownerWebId),
+    ownerWebId,
+    markerUrl,
+    dataUrlPrefix,
+    dataspaceIds: [...new Set(dataspaceIds)].sort(),
+  };
+};
+
+const statePriority = [
+  "waiting-for-consent",
+  "invalid",
+  "revoked",
+  "unavailable",
+  "idle",
+];
 
 export class EnvironmentalScenarioScheduler {
   constructor({
@@ -73,9 +141,17 @@ export class EnvironmentalScenarioScheduler {
     this.timer = null;
     this.initialTimer = null;
     this.running = false;
-    this.cache = null;
-    this.publicState = emptyPublicState("idle", this.now());
+    this.sources = new Map();
+    this.contributions = new Map();
+    this.sourceStatuses = new Map();
+    this.publicStates = new Map([
+      [COMBINED_DATASPACE, emptyPublicState("idle", this.now())],
+    ]);
     this.lastErrorCode = "";
+  }
+
+  hasRegistryDiscovery() {
+    return Array.isArray(this.config?.registries) && this.config.registries.length > 0;
   }
 
   validateConfiguration() {
@@ -85,11 +161,32 @@ export class EnvironmentalScenarioScheduler {
       );
     };
     if (!this.store || typeof this.store.activateEnvironmentalRun !== "function") fail();
+    if (!this.authManager || typeof this.authManager.runWithServiceFetch !== "function") {
+      fail();
+    }
+    const workerWebId = normalizeEnvironmentalResourceUrl(
+      this.workerIdentity?.webId,
+      { allowHash: true }
+    );
     if (
-      !this.authManager ||
-      typeof this.authManager.runWithServiceFetch !== "function"
+      !workerWebId ||
+      !this.workerIdentity?.oidcIssuer ||
+      !this.workerIdentity?.clientId ||
+      !this.workerIdentity?.clientSecret ||
+      typeof this.publicFetch !== "function"
     ) {
       fail();
+    }
+    if (this.hasRegistryDiscovery()) {
+      for (const registry of this.config.registries) {
+        if (
+          !isValidStatisticsEventSourceId(registry?.id) ||
+          !normalizeEnvironmentalContainerUrl(registry?.url)
+        ) {
+          fail();
+        }
+      }
+      return;
     }
     const markerUrl = normalizeEnvironmentalResourceUrl(this.config?.markerUrl);
     const dataUrlPrefix = normalizeEnvironmentalContainerUrl(
@@ -99,22 +196,7 @@ export class EnvironmentalScenarioScheduler {
       this.config?.ownerWebId,
       { allowHash: true }
     );
-    const workerWebId = normalizeEnvironmentalResourceUrl(
-      this.workerIdentity?.webId,
-      { allowHash: true }
-    );
-    if (
-      !markerUrl ||
-      !dataUrlPrefix ||
-      !ownerWebId ||
-      !workerWebId ||
-      !this.workerIdentity?.oidcIssuer ||
-      !this.workerIdentity?.clientId ||
-      !this.workerIdentity?.clientSecret ||
-      typeof this.publicFetch !== "function"
-    ) {
-      fail();
-    }
+    if (!markerUrl || !dataUrlPrefix || !ownerWebId) fail();
     const ownerOrigin = new URL(ownerWebId).origin;
     if (
       new URL(markerUrl).origin !== ownerOrigin ||
@@ -124,45 +206,41 @@ export class EnvironmentalScenarioScheduler {
     }
   }
 
-  getPublicState() {
-    return structuredClone(this.publicState);
+  getPublicState(dataspaceId = COMBINED_DATASPACE) {
+    const requested = String(dataspaceId || "").trim();
+    if (requested && !isValidStatisticsEventSourceId(requested)) {
+      return emptyPublicState("idle", this.now());
+    }
+    return structuredClone(
+      this.publicStates.get(requested) || emptyPublicState("idle", this.now())
+    );
   }
 
   getHealth() {
     return {
       enabled: Boolean(this.config?.enabled),
       running: this.running,
-      status: this.publicState.status,
+      status: this.getPublicState().status,
+      discoveryMode: this.hasRegistryDiscovery() ? "registries" : "legacy",
       lastErrorCode: this.lastErrorCode || null,
     };
   }
 
-  setUnavailable(status, errorCode) {
-    this.publicState = emptyPublicState(status, this.now());
-    this.lastErrorCode = errorCode || "";
-  }
-
-  publishCache() {
-    if (!this.cache) {
-      this.setUnavailable("unavailable", "missing-memory-cache");
-      return;
+  failClosedPublicStates(status = "unavailable") {
+    const dataspaceIds = new Set([
+      COMBINED_DATASPACE,
+      ...this.publicStates.keys(),
+    ]);
+    for (const source of this.sources.values()) {
+      source.dataspaceIds.forEach((id) => dataspaceIds.add(id));
     }
-    this.publicState = {
-      schemaVersion: 1,
-      revision: this.cache.revision,
-      status: "ready",
-      updatedAt: this.now().toISOString(),
-      activities: this.cache.activities,
-      // Deprecated compatibility aliases for the original single-activity API.
-      track: this.cache.track,
-      activitySummary: this.cache.activitySummary,
-    };
-    this.lastErrorCode = "";
-  }
-
-  clearCache(status, errorCode) {
-    this.cache = null;
-    this.setUnavailable(status, errorCode);
+    for (const contribution of this.contributions.values()) {
+      contribution.dataspaceIds.forEach((id) => dataspaceIds.add(id));
+    }
+    const now = this.now();
+    this.publicStates = new Map(
+      [...dataspaceIds].map((id) => [id, emptyPublicState(status, now)])
+    );
   }
 
   start() {
@@ -170,21 +248,19 @@ export class EnvironmentalScenarioScheduler {
     try {
       this.validateConfiguration();
     } catch {
-      this.setUnavailable("unavailable", "misconfigured");
+      this.lastErrorCode = "misconfigured";
+      this.failClosedPublicStates();
       return;
     }
-
     const intervalMs = this.config.pollSeconds * 1000;
     this.timer = setInterval(() => {
-      this.run().catch(() => {
-        console.error("Environmental scenario refresh failed.");
-      });
+      this.run().catch(() => console.error("Environmental scenario refresh failed."));
     }, intervalMs);
     this.initialTimer = setTimeout(() => {
       this.initialTimer = null;
-      this.run().catch(() => {
-        console.error("Initial environmental scenario refresh failed.");
-      });
+      this.run().catch(() =>
+        console.error("Initial environmental scenario refresh failed.")
+      );
     }, 3000);
   }
 
@@ -195,61 +271,162 @@ export class EnvironmentalScenarioScheduler {
     this.initialTimer = null;
   }
 
+  legacySource() {
+    return {
+      donorKey: "legacy",
+      ownerWebId: normalizeEnvironmentalResourceUrl(this.config.ownerWebId, {
+        allowHash: true,
+      }),
+      markerUrl: normalizeEnvironmentalResourceUrl(this.config.markerUrl),
+      dataUrlPrefix: normalizeEnvironmentalContainerUrl(this.config.dataUrlPrefix),
+      dataspaceIds: ["legacy"],
+    };
+  }
+
+  async discoverSources() {
+    if (!this.hasRegistryDiscovery()) {
+      return { sources: new Map([["legacy", this.legacySource()]]), complete: true };
+    }
+    const sources = new Map();
+    let complete = true;
+    await this.authManager.runWithServiceFetch(
+      async (solidFetch) => {
+        const timedFetch = (input, options = {}) =>
+          fetchWithTimeout(
+            solidFetch,
+            input,
+            options,
+            this.config.requestTimeoutMs
+          );
+        const registryResults = await mapWithBoundedConcurrency(
+          this.config.registries,
+          REGISTRY_DISCOVERY_CONCURRENCY,
+          async (registry) => {
+            let entryError = false;
+            try {
+              const members = await listRegistryMembers(registry.url, timedFetch, {
+                concurrency: REGISTRY_ENTRY_CONCURRENCY,
+                onEntryError: () => {
+                  entryError = true;
+                },
+              });
+              if (entryError) complete = false;
+              return { registry, members };
+            } catch {
+              complete = false;
+              return { registry, members: [] };
+            }
+          }
+        );
+
+        const memberDataspaces = new Map();
+        for (const { registry, members } of registryResults) {
+          for (const ownerWebId of members) {
+            const ids = memberDataspaces.get(ownerWebId) || new Set();
+            ids.add(registry.id);
+            memberDataspaces.set(ownerWebId, ids);
+          }
+        }
+
+        const profiles = await mapWithBoundedConcurrency(
+          memberDataspaces.entries(),
+          PROFILE_DISCOVERY_CONCURRENCY,
+          async ([ownerWebId, dataspaceIds]) => {
+            try {
+              const resources = await discoverMemberResources(
+                ownerWebId,
+                timedFetch
+              );
+              return { ownerWebId, dataspaceIds: [...dataspaceIds], resources };
+            } catch {
+              complete = false;
+              return { ownerWebId, dataspaceIds: [...dataspaceIds], resources: null };
+            }
+          }
+        );
+        for (const { ownerWebId, dataspaceIds, resources } of profiles) {
+          if (!resources?.podRoot) continue;
+          const source = sourceForMember(
+            ownerWebId,
+            resources.podRoot,
+            dataspaceIds
+          );
+          if (source) sources.set(source.donorKey, source);
+        }
+      },
+      { retryOnAuthError: true }
+    );
+    return { sources, complete };
+  }
+
+  reconcileSources(discovered, complete) {
+    const next = complete ? new Map() : new Map(this.sources);
+    for (const [donorKey, source] of discovered) {
+      const prior = next.get(donorKey);
+      next.set(
+        donorKey,
+        !complete && prior
+          ? {
+              ...source,
+              dataspaceIds: [
+                ...new Set([...prior.dataspaceIds, ...source.dataspaceIds]),
+              ].sort(),
+            }
+          : source
+      );
+    }
+    if (complete) {
+      for (const donorKey of this.sources.keys()) {
+        if (discovered.has(donorKey)) continue;
+        this.store.archiveActiveEnvironmentalRun(
+          "registry-member-missing",
+          donorKey
+        );
+        this.contributions.delete(donorKey);
+        this.sourceStatuses.delete(donorKey);
+      }
+    }
+    this.sources = next;
+  }
+
   async run() {
     if (!this.config?.enabled || this.running) return this.getPublicState();
     this.running = true;
     try {
       this.validateConfiguration();
-      const markerResult = await this.loadMarker();
-      if (markerResult.missing) {
-        this.store.archiveActiveEnvironmentalRun("marker-missing");
-        this.clearCache("idle", "");
-        return this.getPublicState();
+      const discovery = await this.discoverSources();
+      this.reconcileSources(discovery.sources, discovery.complete);
+      for (const source of this.sources.values()) {
+        try {
+          await this.processSource(source);
+        } catch (error) {
+          this.contributions.delete(source.donorKey);
+          const invalid =
+            error instanceof InvalidEnvironmentalMarkerError ||
+            error instanceof InvalidEnvironmentalScenarioError;
+          this.sourceStatuses.set(source.donorKey, invalid ? "invalid" : "unavailable");
+          this.lastErrorCode = error?.code || "refresh-failed";
+        }
       }
-
-      const marker = markerResult.marker;
-      if (marker.status === "reset") {
-        this.store.archiveActiveEnvironmentalRun("marker-reset");
-        this.clearCache("idle", "");
-        return this.getPublicState();
-      }
-
-      const activation = this.store.activateEnvironmentalRun({
-        ...marker,
-        requestId: randomUUID(),
-      });
-      if (activation.outcome === "replay") {
-        this.clearCache("invalid", "replayed-run-id");
-        return this.getPublicState();
-      }
-      if (activation.outcome === "created") {
-        this.cache = null;
-      }
-
-      await this.processActiveRun(marker, activation.run);
+      this.rebuildPublicStates();
       return this.getPublicState();
     } catch (error) {
-      const invalid =
-        error instanceof InvalidEnvironmentalMarkerError ||
-        error instanceof InvalidEnvironmentalScenarioError;
-      this.setUnavailable(invalid ? "invalid" : "unavailable", error?.code || "refresh-failed");
+      this.lastErrorCode = error?.code || "discovery-failed";
+      this.failClosedPublicStates();
       return this.getPublicState();
     } finally {
       this.running = false;
     }
   }
 
-  async loadMarker() {
+  async loadMarker(source) {
     const response = await fetchWithTimeout(
       this.publicFetch,
-      this.config.markerUrl,
+      source.markerUrl,
       {
         method: "GET",
         cache: "no-store",
-        headers: {
-          Accept: "application/json",
-          "Cache-Control": "no-cache",
-        },
+        headers: { Accept: "application/json", "Cache-Control": "no-cache" },
       },
       this.config.requestTimeoutMs
     );
@@ -261,7 +438,7 @@ export class EnvironmentalScenarioScheduler {
     return {
       missing: false,
       marker: parseEnvironmentalMarker(text, {
-        dataUrlPrefix: this.config.dataUrlPrefix,
+        dataUrlPrefix: source.dataUrlPrefix,
       }),
     };
   }
@@ -284,28 +461,28 @@ export class EnvironmentalScenarioScheduler {
     try {
       await response.body?.cancel();
     } catch {
-      // The response status is sufficient; cancellation is best effort.
+      // Best effort only.
     }
     if (response.status === 401 || response.status === 403) return true;
     if (response.status === 404 || response.status === 410) return false;
     if (response.ok || isRedirect(response)) {
-      const error = new InvalidEnvironmentalScenarioError(
+      throw new InvalidEnvironmentalScenarioError(
         response.ok ? "resource-is-public" : "resource-redirected"
       );
-      throw error;
     }
     throw responseError(response.status);
   }
 
-  async authenticatedScenarioFetch(run) {
+  async authenticatedScenarioFetch(source, run) {
+    const cached = this.contributions.get(source.donorKey);
     return this.authManager.runWithServiceFetch(
       async (solidFetch) => {
         const headers = {
           Accept: "application/geo+json, application/json",
           "Cache-Control": "no-cache",
         };
-        if (this.cache?.scenarioRunId === run.scenarioRunId && this.cache.etag) {
-          headers["If-None-Match"] = this.cache.etag;
+        if (cached?.scenarioRunId === run.scenarioRunId && cached.etag) {
+          headers["If-None-Match"] = cached.etag;
         }
         const response = await fetchWithTimeout(
           solidFetch,
@@ -320,131 +497,226 @@ export class EnvironmentalScenarioScheduler {
     );
   }
 
-  async processActiveRun(marker, originalRun) {
+  setSourceStatus(source, status) {
+    this.sourceStatuses.set(source.donorKey, status);
+  }
+
+  async processSource(source) {
+    const markerResult = await this.loadMarker(source);
+    if (markerResult.missing || markerResult.marker.status === "reset") {
+      this.store.archiveActiveEnvironmentalRun(
+        markerResult.missing ? "marker-missing" : "marker-reset",
+        source.donorKey
+      );
+      this.contributions.delete(source.donorKey);
+      this.setSourceStatus(source, "idle");
+      return;
+    }
+    const marker = markerResult.marker;
+    const activation = this.store.activateEnvironmentalRun({
+      ...marker,
+      donorKey: source.donorKey,
+      dataspaceIds: source.dataspaceIds,
+      requestId: randomUUID(),
+    });
+    if (activation.outcome === "replay") {
+      this.contributions.delete(source.donorKey);
+      this.setSourceStatus(source, "invalid");
+      return;
+    }
+    if (activation.outcome === "created") this.contributions.delete(source.donorKey);
+
     const restricted = await this.verifyResourceIsRestricted(
-      originalRun.distributionUrl
+      activation.run.distributionUrl
     );
     if (!restricted) {
-      this.store.updateEnvironmentalRun(originalRun.scenarioRunId, {
-        accessState: "missing",
-        lastCheckedAt: this.now().toISOString(),
-        lastErrorCode: "resource-missing",
-      });
-      this.clearCache("unavailable", "resource-missing");
+      this.store.updateEnvironmentalRun(
+        activation.run.scenarioRunId,
+        {
+          accessState: "missing",
+          lastCheckedAt: this.now().toISOString(),
+          lastErrorCode: "resource-missing",
+        },
+        source.donorKey
+      );
+      this.contributions.delete(source.donorKey);
+      this.setSourceStatus(source, "unavailable");
       return;
     }
 
-    const requestRun = this.store.getEnvironmentalRun(originalRun.scenarioRunId);
-    if (requestRun?.requestState === "not-requested") {
-      await this.sendAccessRequest(marker, requestRun);
-      const afterRequest = this.store.getEnvironmentalRun(originalRun.scenarioRunId);
-      this.store.updateEnvironmentalRun(originalRun.scenarioRunId, {
-        accessState: "waiting",
-        lastCheckedAt: this.now().toISOString(),
-        lastErrorCode:
-          afterRequest?.requestState === "sent"
-            ? ""
-            : afterRequest?.lastErrorCode || "request-delivery-failed",
-      });
-      if (afterRequest?.requestState === "sent") {
-        this.clearCache("waiting-for-consent", "");
-      } else {
-        this.clearCache("unavailable", "request-delivery-failed");
-      }
+    let run = this.store.getEnvironmentalRun(
+      activation.run.scenarioRunId,
+      source.donorKey
+    );
+    if (run?.requestState === "not-requested") {
+      await this.sendAccessRequest(source, marker, run);
+      run = this.store.getEnvironmentalRun(run.scenarioRunId, source.donorKey);
+      this.store.updateEnvironmentalRun(
+        run.scenarioRunId,
+        {
+          accessState: "waiting",
+          lastCheckedAt: this.now().toISOString(),
+          lastErrorCode:
+            run.requestState === "sent"
+              ? ""
+              : run.lastErrorCode || "request-delivery-failed",
+        },
+        source.donorKey
+      );
+      this.contributions.delete(source.donorKey);
+      this.setSourceStatus(
+        source,
+        run.requestState === "sent" ? "waiting-for-consent" : "unavailable"
+      );
       return;
     }
-    if (requestRun?.requestState !== "sent") {
-      this.clearCache("unavailable", "request-delivery-failed");
+    if (run?.requestState !== "sent") {
+      this.contributions.delete(source.donorKey);
+      this.setSourceStatus(source, "unavailable");
       return;
     }
 
-    const response = await this.authenticatedScenarioFetch(originalRun);
+    const response = await this.authenticatedScenarioFetch(source, run);
     const checkedAt = this.now().toISOString();
     if (response.status === 403) {
-      const current = this.store.getEnvironmentalRun(originalRun.scenarioRunId);
-      const wasGranted = Boolean(current?.lastSuccessAt) ||
-        this.cache?.scenarioRunId === originalRun.scenarioRunId;
-      const afterRequest = this.store.getEnvironmentalRun(originalRun.scenarioRunId);
-      this.store.updateEnvironmentalRun(originalRun.scenarioRunId, {
-        accessState: wasGranted ? "revoked" : "waiting",
-        lastCheckedAt: checkedAt,
-        lastErrorCode:
-          afterRequest?.requestState === "sent"
-            ? ""
-            : afterRequest?.lastErrorCode || "request-delivery-failed",
-      });
-      if (wasGranted) {
-        this.clearCache("revoked", "");
-      } else if (afterRequest?.requestState === "sent") {
-        this.clearCache("waiting-for-consent", "");
-      } else {
-        this.clearCache("unavailable", "request-delivery-failed");
-      }
+      const cached = this.contributions.get(source.donorKey);
+      const wasGranted = Boolean(run.lastSuccessAt) ||
+        cached?.scenarioRunId === run.scenarioRunId;
+      this.store.updateEnvironmentalRun(
+        run.scenarioRunId,
+        {
+          accessState: wasGranted ? "revoked" : "waiting",
+          lastCheckedAt: checkedAt,
+          lastErrorCode: "",
+        },
+        source.donorKey
+      );
+      this.contributions.delete(source.donorKey);
+      this.setSourceStatus(source, wasGranted ? "revoked" : "waiting-for-consent");
       return;
     }
-
     if (response.status === 304) {
-      if (this.cache?.scenarioRunId !== originalRun.scenarioRunId) {
+      const cached = this.contributions.get(source.donorKey);
+      if (!cached || cached.scenarioRunId !== run.scenarioRunId) {
         throw new Error("Conditional scenario response has no memory cache.");
       }
-      this.store.updateEnvironmentalRun(originalRun.scenarioRunId, {
-        accessState: "ready",
-        lastCheckedAt: checkedAt,
-        lastSuccessAt: checkedAt,
-        lastErrorCode: "",
-      });
-      this.publishCache();
+      this.store.updateEnvironmentalRun(
+        run.scenarioRunId,
+        {
+          accessState: "ready",
+          lastCheckedAt: checkedAt,
+          lastSuccessAt: checkedAt,
+          lastErrorCode: "",
+        },
+        source.donorKey
+      );
+      cached.dataspaceIds = [...run.dataspaceIds];
+      this.setSourceStatus(source, "ready");
       return;
     }
     if (response.status === 404 || response.status === 410) {
-      this.store.updateEnvironmentalRun(originalRun.scenarioRunId, {
-        accessState: "missing",
-        lastCheckedAt: checkedAt,
-        lastErrorCode: "resource-missing",
-      });
-      this.clearCache("unavailable", "resource-missing");
+      this.store.updateEnvironmentalRun(
+        run.scenarioRunId,
+        {
+          accessState: "missing",
+          lastCheckedAt: checkedAt,
+          lastErrorCode: "resource-missing",
+        },
+        source.donorKey
+      );
+      this.contributions.delete(source.donorKey);
+      this.setSourceStatus(source, "unavailable");
       return;
     }
     if (!response.ok || isRedirect(response)) throw responseError(response.status);
 
     const text = await readResponseTextLimited(response, this.config.maxBytes);
     const parsed = parseEnvironmentalScenarioBundle(text, {
-      scenarioRunId: originalRun.scenarioRunId,
+      scenarioRunId: run.scenarioRunId,
       maxBytes: this.config.maxBytes,
     });
-    const active = this.store.getActiveEnvironmentalRun();
-    if (!active || active.scenarioRunId !== originalRun.scenarioRunId) return;
+    const active = this.store.getActiveEnvironmentalRun(source.donorKey);
+    if (!active || active.scenarioRunId !== run.scenarioRunId) return;
     if (active.sourceFingerprint && active.sourceFingerprint !== parsed.fingerprint) {
       throw new InvalidEnvironmentalScenarioError("snapshot-mutated");
     }
-
     const etag = response.headers.get("etag") || "";
-    this.cache = {
-      scenarioRunId: originalRun.scenarioRunId,
+    this.contributions.set(source.donorKey, {
+      contributorKey: source.donorKey,
+      scenarioRunId: run.scenarioRunId,
       etag,
-      revision: scenarioRevision(originalRun.scenarioRunId, parsed.fingerprint),
+      fingerprint: parsed.fingerprint,
       activities: parsed.activities,
-      track: parsed.track,
-      activitySummary: parsed.activitySummary,
-    };
-    this.store.updateEnvironmentalRun(originalRun.scenarioRunId, {
-      accessState: "ready",
-      lastCheckedAt: checkedAt,
-      lastSuccessAt: checkedAt,
-      sourceEtag: etag,
-      sourceFingerprint: parsed.fingerprint,
-      lastErrorCode: "",
+      dataspaceIds: [...active.dataspaceIds],
     });
-    this.publishCache();
+    this.store.updateEnvironmentalRun(
+      run.scenarioRunId,
+      {
+        accessState: "ready",
+        lastCheckedAt: checkedAt,
+        lastSuccessAt: checkedAt,
+        sourceEtag: etag,
+        sourceFingerprint: parsed.fingerprint,
+        lastErrorCode: "",
+      },
+      source.donorKey
+    );
+    this.setSourceStatus(source, "ready");
+    this.lastErrorCode = "";
   }
 
-  async sendAccessRequest(marker, run) {
+  rebuildPublicStates() {
+    const dataspaceIds = new Set([COMBINED_DATASPACE]);
+    for (const source of this.sources.values()) {
+      source.dataspaceIds.forEach((id) => dataspaceIds.add(id));
+    }
+    for (const contribution of this.contributions.values()) {
+      contribution.dataspaceIds.forEach((id) => dataspaceIds.add(id));
+    }
+    const now = this.now();
+    const states = new Map();
+    for (const dataspaceId of dataspaceIds) {
+      const applies = (source) =>
+        !dataspaceId || source.dataspaceIds.includes(dataspaceId);
+      const sources = [...this.sources.values()].filter(applies);
+      const contributions = [...this.contributions.values()].filter((entry) =>
+        !dataspaceId || entry.dataspaceIds.includes(dataspaceId)
+      );
+      const routes = limitPublicEnvironmentalRoutes(
+        aggregateEnvironmentalContributions(contributions, {
+          minDonorsPerRoute: this.config.minDonorsPerRoute || 3,
+        })
+      );
+      const threshold = Math.max(1, Number(this.config.minDonorsPerRoute) || 3);
+      // With an anonymity threshold, even status transitions must not reveal
+      // that one or two donors already published or granted access. Until at
+      // least one aggregate is visible, the public state is indistinguishable
+      // from an empty scenario. Detailed donor state remains internal health data.
+      let status = routes.length ? "ready" : "idle";
+      if (threshold === 1 && !contributions.length && sources.length) {
+        const statuses = sources.map(
+          (source) => this.sourceStatuses.get(source.donorKey) || "idle"
+        );
+        status = statePriority.find((candidate) => statuses.includes(candidate)) || "idle";
+      }
+      const state = emptyPublicState(status, now);
+      if (status === "ready") {
+        state.routes = routes;
+        state.revision = aggregateRevision(routes);
+        state.geometryRevision = aggregateGeometryRevision(routes);
+      }
+      states.set(dataspaceId, state);
+    }
+    this.publicStates = states;
+  }
+
+  async sendAccessRequest(source, marker, run) {
     let inboxUrl;
     try {
       inboxUrl = await this.authManager.runWithServiceFetch(
         (solidFetch) =>
           resolveEnvironmentalOwnerInbox(
-            this.config.ownerWebId,
+            source.ownerWebId,
             (url, options = {}) =>
               fetchWithTimeout(
                 solidFetch,
@@ -456,14 +728,34 @@ export class EnvironmentalScenarioScheduler {
         { retryOnAuthError: true }
       );
     } catch {
-      this.store.updateEnvironmentalRun(run.scenarioRunId, {
-        lastErrorCode: "owner-inbox-unavailable",
-      });
+      this.store.updateEnvironmentalRun(
+        run.scenarioRunId,
+        { lastErrorCode: "owner-inbox-unavailable" },
+        source.donorKey
+      );
       return false;
     }
-
     const attemptedAt = this.now().toISOString();
-    if (!this.store.claimEnvironmentalRequest(run.scenarioRunId, attemptedAt)) {
+    if (
+      !this.store.claimEnvironmentalRequest(
+        run.scenarioRunId,
+        attemptedAt,
+        source.donorKey,
+        source.dataspaceIds
+      )
+    ) {
+      return false;
+    }
+    const frozenRun = this.store.getEnvironmentalRun(
+      run.scenarioRunId,
+      source.donorKey
+    );
+    if (!frozenRun?.dataspaceIds?.length) {
+      this.store.updateEnvironmentalRun(
+        run.scenarioRunId,
+        { requestState: "failed", lastErrorCode: "request-membership-missing" },
+        source.donorKey
+      );
       return false;
     }
     const body = buildEnvironmentalAccessRequest({
@@ -474,8 +766,8 @@ export class EnvironmentalScenarioScheduler {
         { allowHash: true }
       ),
       createdAt: attemptedAt,
+      dataspaceIds: frozenRun.dataspaceIds,
     });
-
     try {
       const response = await this.authManager.runWithServiceFetch(
         async (solidFetch) => {
@@ -499,18 +791,23 @@ export class EnvironmentalScenarioScheduler {
       );
       if (!response.ok || isRedirect(response)) throw responseError(response.status);
       const location = response.headers.get("location") || "";
-      this.store.updateEnvironmentalRun(run.scenarioRunId, {
-        requestState: "sent",
-        requestSentAt: this.now().toISOString(),
-        requestLocation: location ? new URL(location, inboxUrl).href : "",
-        lastErrorCode: "",
-      });
+      this.store.updateEnvironmentalRun(
+        run.scenarioRunId,
+        {
+          requestState: "sent",
+          requestSentAt: this.now().toISOString(),
+          requestLocation: location ? new URL(location, inboxUrl).href : "",
+          lastErrorCode: "",
+        },
+        source.donorKey
+      );
       return true;
     } catch {
-      this.store.updateEnvironmentalRun(run.scenarioRunId, {
-        requestState: "failed",
-        lastErrorCode: "request-delivery-failed",
-      });
+      this.store.updateEnvironmentalRun(
+        run.scenarioRunId,
+        { requestState: "failed", lastErrorCode: "request-delivery-failed" },
+        source.donorKey
+      );
       return false;
     }
   }

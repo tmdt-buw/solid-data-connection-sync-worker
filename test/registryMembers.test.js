@@ -180,3 +180,45 @@ test("legacy WebID migration is restricted to the exact retired origin", () => {
     ""
   );
 });
+
+test("registry entries can be loaded with bounded concurrency and stable ordering", async () => {
+  const container = "https://registry.example/concurrent/";
+  const entries = ["one", "two", "three", "four"].map(
+    (id) => `${container}${id}.ttl`
+  );
+  let activeEntryRequests = 0;
+  let maximumEntryRequests = 0;
+  const fetch = async (url) => {
+    const target = String(url);
+    let body;
+    if (target === container) {
+      body = `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+        <${container}> a ldp:BasicContainer ;
+          ldp:contains ${entries.map((entry) => `<${entry}>`).join(", ")} .`;
+    } else {
+      const index = entries.indexOf(target);
+      assert.notEqual(index, -1);
+      activeEntryRequests += 1;
+      maximumEntryRequests = Math.max(maximumEntryRequests, activeEntryRequests);
+      await new Promise((resolve) => setTimeout(resolve, 10 + (3 - index) * 2));
+      activeEntryRequests -= 1;
+      body = `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+        <#it> foaf:member <https://pod.example/member-${index}/profile/card#me> .`;
+    }
+    const response = new Response(body, {
+      status: 200,
+      headers: { "Content-Type": "text/turtle" },
+    });
+    Object.defineProperty(response, "url", { value: target });
+    return response;
+  };
+
+  const members = await listRegistryMembers(container, fetch, { concurrency: 2 });
+  assert.equal(maximumEntryRequests, 2);
+  assert.deepEqual(
+    members,
+    entries.map(
+      (_, index) => `https://pod.example/member-${index}/profile/card#me`
+    )
+  );
+});
