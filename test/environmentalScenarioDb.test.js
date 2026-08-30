@@ -127,6 +127,53 @@ test("environmental runs are active per donor and memberships remain partitioned
   }
 });
 
+test("migration removes the obsolete global active-run index", () => {
+  const directory = mkdtempSync(join(tmpdir(), "environmental-global-index-"));
+  const dbPath = join(directory, "worker.sqlite");
+  const firstId = "123e4567-e89b-42d3-a456-426614174040";
+  const secondId = "123e4567-e89b-42d3-a456-426614174041";
+  try {
+    const initial = new WorkerDatabase(dbPath);
+    initial.activateEnvironmentalRun({
+      ...runInput(firstId, "request-a"),
+      donorKey: "donor-a",
+      dataspaceIds: ["test"],
+    });
+    initial.db.exec(`
+      CREATE UNIQUE INDEX environmental_scenario_one_active
+        ON environmental_scenario_runs(active)
+        WHERE active = 1;
+    `);
+    initial.db.close();
+
+    const migrated = new WorkerDatabase(dbPath);
+    const indexNames = migrated.db
+      .prepare(`
+        SELECT name FROM sqlite_master
+        WHERE type = 'index' AND tbl_name = 'environmental_scenario_runs'
+      `)
+      .all()
+      .map(({ name }) => name);
+    assert.equal(indexNames.includes("environmental_scenario_one_active"), false);
+    assert.equal(
+      indexNames.includes("environmental_scenario_one_active_per_donor"),
+      true
+    );
+    assert.equal(
+      migrated.activateEnvironmentalRun({
+        ...runInput(secondId, "request-b"),
+        donorKey: "donor-b",
+        dataspaceIds: ["test"],
+      }).outcome,
+      "created"
+    );
+    assert.equal(migrated.listActiveEnvironmentalRuns().length, 2);
+    migrated.db.close();
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("dataspace memberships freeze atomically with the first access request", () => {
   const directory = mkdtempSync(join(tmpdir(), "environmental-membership-freeze-"));
   const store = new WorkerDatabase(join(directory, "worker.sqlite"));
@@ -186,6 +233,7 @@ test("a migrated legacy run id is replay-protected for discovered donors", () =>
       ...runInput(runId, "new-request-must-not-be-used"),
       donorKey: "discovered-donor",
       dataspaceIds: ["test"],
+      allowLegacyRekey: true,
     });
     assert.equal(activation.outcome, "replay");
     assert.equal(store.getActiveEnvironmentalRun("discovered-donor"), null);
@@ -201,6 +249,164 @@ test("a migrated legacy run id is replay-protected for discovered donors", () =>
   } finally {
     store.db.close();
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("an active granted legacy run rekeys without widening frozen consent", () => {
+  const directory = mkdtempSync(join(tmpdir(), "environmental-legacy-rekey-"));
+  const store = new WorkerDatabase(join(directory, "worker.sqlite"));
+  const runId = "123e4567-e89b-42d3-a456-426614174014";
+  try {
+    store.activateEnvironmentalRun(runInput(runId, "legacy-request"));
+    store.claimEnvironmentalRequest(
+      runId,
+      "2026-08-20T12:01:00.000Z",
+      "legacy",
+      ["legacy"]
+    );
+    store.updateEnvironmentalRun(runId, {
+      requestState: "sent",
+      requestSentAt: "2026-08-20T12:01:01.000Z",
+      requestLocation: "https://pod.example/inbox/access-request.ttl",
+      accessState: "ready",
+      lastCheckedAt: "2026-08-20T12:02:00.000Z",
+      lastSuccessAt: "2026-08-20T12:02:00.000Z",
+      sourceEtag: '"activity-v1"',
+      sourceFingerprint: "sha256-frozen-snapshot",
+    });
+    const before = store.getActiveEnvironmentalRun("legacy");
+
+    const activation = store.activateEnvironmentalRun({
+      ...runInput(runId, "must-not-replace-request"),
+      donorKey: "configured-owner-donor-key",
+      dataspaceIds: ["test", "stadt-wuppertal"],
+      allowLegacyRekey: true,
+    });
+
+    assert.equal(activation.outcome, "rehydrated");
+    assert.equal(store.getActiveEnvironmentalRun("legacy"), null);
+    const rehydrated = store.getActiveEnvironmentalRun(
+      "configured-owner-donor-key"
+    );
+    assert.equal(rehydrated.runKey, before.runKey);
+    assert.equal(rehydrated.requestId, before.requestId);
+    assert.equal(rehydrated.requestState, "sent");
+    assert.equal(rehydrated.requestLocation, before.requestLocation);
+    assert.equal(rehydrated.accessState, "ready");
+    assert.equal(rehydrated.lastSuccessAt, before.lastSuccessAt);
+    assert.equal(rehydrated.sourceEtag, before.sourceEtag);
+    assert.equal(rehydrated.sourceFingerprint, before.sourceFingerprint);
+    assert.deepEqual(
+      rehydrated.dataspaceIds,
+      ["legacy"],
+      "registry discovery must not widen the consent scope of a migrated request"
+    );
+    assert.equal(store.listActiveEnvironmentalRuns().length, 1);
+    assert.equal(
+      store.claimEnvironmentalRequest(
+        runId,
+        "2026-08-20T12:03:00.000Z",
+        "configured-owner-donor-key",
+        ["test"]
+      ),
+      false,
+      "the already sent request must never be claimed a second time"
+    );
+  } finally {
+    store.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("legacy rekey requires owner authorization, exact metadata, and ready state", () => {
+  const cases = [
+    {
+      name: "owner-not-authorized",
+      patch: {},
+      activation: { allowLegacyRekey: false },
+    },
+    {
+      name: "dataset-identifier-changed",
+      patch: {},
+      activation: {
+        allowLegacyRekey: true,
+        datasetIdentifier: "solid-tours-activity-changed",
+      },
+    },
+    {
+      name: "catalog-dataset-url-changed",
+      patch: {},
+      activation: {
+        allowLegacyRekey: true,
+        catalogDatasetUrl: "https://pod.example/catalog/changed.ttl#it",
+      },
+    },
+    {
+      name: "distribution-url-changed",
+      patch: {},
+      activation: {
+        allowLegacyRekey: true,
+        distributionUrl:
+          "https://pod.example/laura/solid-tours/runs/changed/activity.geojson",
+      },
+    },
+    {
+      name: "published-at-changed",
+      patch: {},
+      activation: {
+        allowLegacyRekey: true,
+        publishedAt: "2026-08-20T12:00:00.001Z",
+      },
+    },
+    {
+      name: "request-not-sent",
+      patch: { requestState: "sending" },
+      activation: { allowLegacyRekey: true },
+    },
+    {
+      name: "access-not-ready",
+      patch: { accessState: "waiting" },
+      activation: { allowLegacyRekey: true },
+    },
+  ];
+  for (const [index, item] of cases.entries()) {
+    const directory = mkdtempSync(
+      join(tmpdir(), `environmental-legacy-rekey-${item.name}-`)
+    );
+    const store = new WorkerDatabase(join(directory, "worker.sqlite"));
+    const runId = `123e4567-e89b-42d3-a456-42661417402${index + 1}`;
+    try {
+      store.activateEnvironmentalRun(runInput(runId, `legacy-${item.name}`));
+      store.claimEnvironmentalRequest(
+        runId,
+        "2026-08-20T12:01:00.000Z",
+        "legacy",
+        ["legacy"]
+      );
+      store.updateEnvironmentalRun(runId, {
+        requestState: "sent",
+        accessState: "ready",
+        sourceFingerprint: "sha256-frozen-snapshot",
+        ...item.patch,
+      });
+
+      const activation = store.activateEnvironmentalRun({
+        ...runInput(runId, `replacement-${item.name}`),
+        donorKey: "discovered-donor",
+        dataspaceIds: ["test"],
+        ...item.activation,
+      });
+
+      assert.equal(activation.outcome, "replay", item.name);
+      assert.equal(store.getActiveEnvironmentalRun("discovered-donor"), null);
+      assert.equal(store.getActiveEnvironmentalRun("legacy").scenarioRunId, runId);
+      assert.deepEqual(store.getActiveEnvironmentalRun("legacy").dataspaceIds, [
+        "legacy",
+      ]);
+    } finally {
+      store.db.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
   }
 });
 

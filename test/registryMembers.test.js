@@ -222,3 +222,102 @@ test("registry entries can be loaded with bounded concurrency and stable orderin
     )
   );
 });
+
+test("registry discovery stops at entry and member limits without leaking identities", async () => {
+  const container = "https://registry.example/oversized/";
+  const entries = Array.from(
+    { length: 6 },
+    (_, index) => `${container}member-${index}.ttl`
+  );
+  const fetchedUrls = [];
+  const fetch = async (url) => {
+    const target = String(url);
+    fetchedUrls.push(target);
+    const index = entries.indexOf(target);
+    const body = target === container
+      ? `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+         <${container}> a ldp:BasicContainer ;
+           ldp:contains ${entries.map((entry) => `<${entry}>`).join(", ")} .`
+      : `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+         <#it> foaf:member <https://pod.example/member-${index}/profile/card#me> .`;
+    const response = new Response(body, {
+      status: index >= 0 || target === container ? 200 : 404,
+      headers: { "Content-Type": "text/turtle" },
+    });
+    Object.defineProperty(response, "url", { value: target });
+    return response;
+  };
+  const diagnostics = [];
+
+  const members = await listRegistryMembers(container, fetch, {
+    concurrency: 2,
+    maxEntries: 3,
+    maxMembers: 2,
+    onLimit: (diagnostic) => diagnostics.push(diagnostic),
+  });
+
+  assert.deepEqual(members, [
+    "https://pod.example/member-0/profile/card#me",
+    "https://pod.example/member-1/profile/card#me",
+  ]);
+  assert.deepEqual(diagnostics, [
+    { code: "registry-entry-limit-exceeded" },
+    { code: "registry-member-limit-exceeded" },
+  ]);
+  assert.equal(fetchedUrls.length, 4, "container plus at most three entries");
+  assert.equal(fetchedUrls.some((url) => entries.slice(3).includes(url)), false);
+  const serializedDiagnostics = JSON.stringify(diagnostics);
+  assert.equal(serializedDiagnostics.includes(container), false);
+  assert.equal(serializedDiagnostics.includes("member-0"), false);
+});
+
+test("registry entry pages advance deterministically without exposing entry URLs", async () => {
+  const container = "https://registry.example/paged/";
+  const entries = ["four", "one", "three", "two"].map(
+    (id) => `${container}${id}.ttl`
+  );
+  const fetch = async (url) => {
+    const target = String(url);
+    const index = entries.indexOf(target);
+    const body = target === container
+      ? `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+         <${container}> a ldp:BasicContainer ;
+           ldp:contains ${entries.map((entry) => `<${entry}>`).join(", ")} .`
+      : `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+         <#it> foaf:member <https://pod.example/${target.split("/").pop()}/profile/card#me> .`;
+    const response = new Response(body, {
+      status: index >= 0 || target === container ? 200 : 404,
+      headers: { "Content-Type": "text/turtle" },
+    });
+    Object.defineProperty(response, "url", { value: target });
+    return response;
+  };
+
+  const first = await listRegistryMembers(container, fetch, {
+    entryOffset: 0,
+    includePage: true,
+    maxEntries: 2,
+    maxMembers: 2,
+  });
+  const second = await listRegistryMembers(container, fetch, {
+    entryOffset: first.nextEntryOffset,
+    includePage: true,
+    maxEntries: 2,
+    maxMembers: 2,
+  });
+
+  assert.equal(first.complete, false);
+  assert.equal(first.nextEntryOffset, 2);
+  assert.equal(second.complete, true);
+  assert.equal(second.nextEntryOffset, 4);
+  assert.equal(first.revision, second.revision);
+  assert.deepEqual([...first.members, ...second.members], [
+    "https://pod.example/four.ttl/profile/card#me",
+    "https://pod.example/one.ttl/profile/card#me",
+    "https://pod.example/three.ttl/profile/card#me",
+    "https://pod.example/two.ttl/profile/card#me",
+  ]);
+  const metadata = JSON.stringify({ ...first, members: undefined });
+  assert.equal(metadata.includes(container), false);
+  assert.equal(metadata.includes("four.ttl"), false);
+});

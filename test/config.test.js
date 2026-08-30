@@ -7,18 +7,72 @@ import {
   resolveEnvironmentalRegistries,
 } from "../src/config.js";
 
-test("environmental anonymity threshold cannot be configured below three", async () => {
-  assert.equal(config.environmentalScenario.minDonorsPerRoute >= 3, true);
+test("environmental aggregation threshold cannot be configured below two", async () => {
+  assert.equal(config.environmentalScenario.minDonorsPerRoute >= 2, true);
   const previous = process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE;
   process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE = "1";
   try {
     const reloaded = await import(`../src/config.js?minimum-k=${Date.now()}`);
-    assert.equal(reloaded.config.environmentalScenario.minDonorsPerRoute, 3);
+    assert.equal(reloaded.config.environmentalScenario.minDonorsPerRoute, 2);
+
+    process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE = "2";
+    const configured = await import(`../src/config.js?configured-k=${Date.now()}`);
+    assert.equal(configured.config.environmentalScenario.minDonorsPerRoute, 2);
   } finally {
     if (previous === undefined) {
       delete process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE;
     } else {
       process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE = previous;
+    }
+  }
+});
+
+test("environmental discovery work budgets accept safe values and reject oversized ones", async () => {
+  const names = [
+    "ENVIRONMENTAL_SCENARIO_MAX_REGISTRIES_PER_POLL",
+    "ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_ENTRIES_PER_POLL",
+    "ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_MEMBERS_PER_POLL",
+    "ENVIRONMENTAL_SCENARIO_DISCOVERY_TIMEOUT_MS",
+  ];
+  const previous = new Map(names.map((name) => [name, process.env[name]]));
+  try {
+    process.env.ENVIRONMENTAL_SCENARIO_MAX_REGISTRIES_PER_POLL = "999";
+    process.env.ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_ENTRIES_PER_POLL = "9999";
+    process.env.ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_MEMBERS_PER_POLL = "9999";
+    process.env.ENVIRONMENTAL_SCENARIO_DISCOVERY_TIMEOUT_MS = "999999";
+    const oversized = await import(
+      `../src/config.js?oversized-discovery=${Date.now()}-${Math.random()}`
+    );
+    assert.deepEqual(
+      {
+        registries: oversized.config.environmentalScenario.maxRegistriesPerPoll,
+        entries: oversized.config.environmentalScenario.maxRegistryEntriesPerPoll,
+        members: oversized.config.environmentalScenario.maxRegistryMembersPerPoll,
+        timeout: oversized.config.environmentalScenario.discoveryTimeoutMs,
+      },
+      { registries: 8, entries: 64, members: 32, timeout: 25_000 }
+    );
+
+    process.env.ENVIRONMENTAL_SCENARIO_MAX_REGISTRIES_PER_POLL = "2";
+    process.env.ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_ENTRIES_PER_POLL = "4";
+    process.env.ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_MEMBERS_PER_POLL = "3";
+    process.env.ENVIRONMENTAL_SCENARIO_DISCOVERY_TIMEOUT_MS = "5000";
+    const configured = await import(
+      `../src/config.js?configured-discovery=${Date.now()}-${Math.random()}`
+    );
+    assert.deepEqual(
+      {
+        registries: configured.config.environmentalScenario.maxRegistriesPerPoll,
+        entries: configured.config.environmentalScenario.maxRegistryEntriesPerPoll,
+        members: configured.config.environmentalScenario.maxRegistryMembersPerPoll,
+        timeout: configured.config.environmentalScenario.discoveryTimeoutMs,
+      },
+      { registries: 2, entries: 4, members: 3, timeout: 5000 }
+    );
+  } finally {
+    for (const [name, value] of previous) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
     }
   }
 });

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -13,6 +14,8 @@ const OWNER_WEBID = "https://pod.example/laura/profile/card#me";
 const MARKER_URL = "https://pod.example/laura/solid-tours/public/current-run.json";
 const DATA_PREFIX = "https://pod.example/laura/solid-tours/runs/";
 const ACTIVITY_URL = `${DATA_PREFIX}${RUN_ID}/activity.geojson`;
+const donorKeyFor = (webId) =>
+  createHash("sha256").update(webId).digest("hex");
 
 const responseAt = (url, body, init) => {
   const response = new Response(body, init);
@@ -77,6 +80,53 @@ function activityBundle(runId = RUN_ID, { reverse = false } = {}) {
   });
 }
 
+function singleActivityBundle(runId, activityType, { reverse = false } = {}) {
+  const longitude = Number(
+    ((2250 / 6_371_000) * (180 / Math.PI)).toFixed(6)
+  );
+  const distanceMeters = haversineMeters([0, 0], [longitude, 0]);
+  const activeMinutes = activityType === "walking" ? 30 : 10;
+  const activitySummary = {
+    distanceMeters,
+    activeMinutes,
+    durationSource: "default-speed",
+    derivationModel: "solid-tours-demo-v1",
+    ...(activityType === "walking"
+      ? {
+          averagePaceMinutesPerKm: activeMinutes / (distanceMeters / 1000),
+          estimatedSteps: 3000,
+        }
+      : {
+          averageSpeedKmh:
+            (distanceMeters / 1000) / (activeMinutes / 60),
+        }),
+  };
+  return JSON.stringify({
+    type: "FeatureCollection",
+    properties: {
+      schemaVersion: "3.0",
+      source: "solid-tours",
+      scenarioRunId: runId,
+      donationScope: "all-completed-activities",
+      activityCount: 1,
+    },
+    features: [{
+      type: "Feature",
+      properties: {
+        activityType,
+        completedDate: "2026-08-20",
+        activitySummary,
+      },
+      geometry: {
+        type: "MultiLineString",
+        coordinates: [
+          reverse ? [[longitude, 0], [0, 0]] : [[0, 0], [longitude, 0]],
+        ],
+      },
+    }],
+  });
+}
+
 const publishedMarker = () => ({
   schemaVersion: 1,
   source: "solid-tours",
@@ -88,7 +138,649 @@ const publishedMarker = () => ({
   publishedAt: "2026-08-20T12:00:00.000Z",
 });
 
-test("multi-donor scheduler aggregates reversed routes and revokes one donor only", async () => {
+const legacyScenarioConfig = (overrides = {}) => ({
+  enabled: true,
+  pollSeconds: 30,
+  ownerWebId: OWNER_WEBID,
+  markerUrl: MARKER_URL,
+  dataUrlPrefix: DATA_PREFIX,
+  maxBytes: 2_097_152,
+  requestTimeoutMs: 1000,
+  minDonorsPerRoute: 2,
+  ...overrides,
+});
+
+const workerIdentity = {
+  webId: "https://pod.example/worker/profile/card#me",
+  oidcIssuer: "https://pod.example/",
+  clientId: "client",
+  clientSecret: "secret",
+};
+
+test("legacy rekey authorization is bound to the configured former owner", () => {
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store: {},
+    authManager: {},
+    scenarioConfig: legacyScenarioConfig({
+      registries: [{ id: "test", url: "https://registry.example/test/" }],
+    }),
+    workerIdentity: {},
+  });
+  const configuredDonorKey = donorKeyFor(OWNER_WEBID);
+
+  assert.equal(
+    scheduler.allowsLegacyRekey({
+      ownerWebId: OWNER_WEBID,
+      donorKey: configuredDonorKey,
+    }),
+    true
+  );
+  assert.equal(
+    scheduler.allowsLegacyRekey({
+      ownerWebId: "https://pod.example/other/profile/card#me",
+      donorKey: donorKeyFor("https://pod.example/other/profile/card#me"),
+    }),
+    false
+  );
+  assert.equal(
+    scheduler.allowsLegacyRekey({
+      ownerWebId: OWNER_WEBID,
+      donorKey: "different-donor-key",
+    }),
+    false
+  );
+});
+
+test("registry fail-closed state excludes contribution-only legacy partitions", () => {
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store: {},
+    authManager: {},
+    scenarioConfig: legacyScenarioConfig({
+      registries: [{ id: "test", url: "https://registry.example/test/" }],
+    }),
+    workerIdentity: {},
+  });
+  const idleState = scheduler.getPublicState();
+  scheduler.publicStates.set("legacy", idleState);
+  scheduler.publicStates.set("prior-space", idleState);
+  scheduler.sources.set("current-donor", { dataspaceIds: ["test"] });
+  scheduler.contributions.set("legacy-donor", { dataspaceIds: ["legacy"] });
+
+  scheduler.failClosedPublicStates();
+
+  assert.deepEqual([...scheduler.publicStates.keys()].sort(), [
+    "",
+    "prior-space",
+    "test",
+  ]);
+  assert.equal(scheduler.getPublicState().status, "unavailable");
+  assert.equal(scheduler.getPublicState("test").status, "unavailable");
+  assert.equal(scheduler.publicStates.has("legacy"), false);
+});
+
+test("configured former owner rehydrates the legacy grant only into combined state", async () => {
+  const directory = mkdtempSync(
+    join(tmpdir(), "environmental-legacy-owner-rehydrate-")
+  );
+  const store = new WorkerDatabase(join(directory, "worker.sqlite"));
+  store.activateEnvironmentalRun({
+    ...publishedMarker(),
+    requestId: "legacy-request",
+  });
+  store.claimEnvironmentalRequest(
+    RUN_ID,
+    "2026-08-20T12:01:00.000Z",
+    "legacy",
+    ["legacy"]
+  );
+  store.updateEnvironmentalRun(RUN_ID, {
+    requestState: "sent",
+    accessState: "ready",
+  });
+  let inboxPosts = 0;
+  const source = {
+    donorKey: donorKeyFor(OWNER_WEBID),
+    ownerWebId: OWNER_WEBID,
+    markerUrl: MARKER_URL,
+    dataUrlPrefix: DATA_PREFIX,
+    dataspaceIds: ["test"],
+  };
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store,
+    authManager: {
+      runWithServiceFetch: (action) =>
+        action(async (input, init = {}) => {
+          const url = String(input);
+          if (url === ACTIVITY_URL && init.method === "GET") {
+            return responseAt(url, singleActivityBundle(RUN_ID, "walking"), {
+              status: 200,
+              headers: {
+                "Content-Type": "application/geo+json",
+                ETag: '"activity-v1"',
+              },
+            });
+          }
+          if (init.method === "POST") inboxPosts += 1;
+          throw new Error(`Unexpected service fetch: ${init.method} ${url}`);
+        }),
+    },
+    scenarioConfig: legacyScenarioConfig({
+      registries: [{ id: "test", url: "https://registry.example/test/" }],
+    }),
+    workerIdentity,
+    publicFetch: async (input, init = {}) => {
+      const url = String(input);
+      if (url === MARKER_URL) {
+        return responseAt(url, JSON.stringify(publishedMarker()), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === ACTIVITY_URL && init.method === "GET") {
+        return responseAt(url, "", { status: 403 });
+      }
+      throw new Error(`Unexpected public fetch: ${init.method} ${url}`);
+    },
+  });
+
+  try {
+    await scheduler.processSource(source);
+    const rehydrated = store.getActiveEnvironmentalRun(source.donorKey);
+    assert.equal(store.getActiveEnvironmentalRun("legacy"), null);
+    assert.equal(rehydrated.requestState, "sent");
+    assert.equal(rehydrated.accessState, "ready");
+    assert.deepEqual(rehydrated.dataspaceIds, ["legacy"]);
+    assert.equal(inboxPosts, 0, "rehydration must not send another request");
+    const legacyContribution = scheduler.contributions.get(source.donorKey);
+    assert.deepEqual(legacyContribution.dataspaceIds, ["legacy"]);
+
+    scheduler.sources.set(source.donorKey, source);
+    scheduler.contributions.set("second-donor", {
+      ...legacyContribution,
+      contributorKey: "second-donor",
+      dataspaceIds: ["test"],
+    });
+    scheduler.rebuildPublicStates();
+
+    assert.equal(scheduler.getPublicState().status, "ready");
+    assert.equal(scheduler.getPublicState("test").status, "idle");
+    assert.equal(scheduler.publicStates.has("legacy"), false);
+  } finally {
+    store.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("protected former-owner marker fails closed against legacy history without rekey", async () => {
+  const directory = mkdtempSync(
+    join(tmpdir(), "environmental-protected-legacy-history-")
+  );
+  const store = new WorkerDatabase(join(directory, "worker.sqlite"));
+  store.activateEnvironmentalRun({
+    ...publishedMarker(),
+    requestId: "legacy-request",
+  });
+  store.claimEnvironmentalRequest(
+    RUN_ID,
+    "2026-08-20T12:01:00.000Z",
+    "legacy",
+    ["legacy"]
+  );
+  store.updateEnvironmentalRun(RUN_ID, {
+    requestState: "sent",
+    accessState: "ready",
+    lastSuccessAt: "2026-08-20T12:02:00.000Z",
+  });
+  const source = {
+    donorKey: donorKeyFor(OWNER_WEBID),
+    ownerWebId: OWNER_WEBID,
+    markerUrl: MARKER_URL,
+    dataUrlPrefix: DATA_PREFIX,
+    dataspaceIds: ["test"],
+  };
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store,
+    authManager: {},
+    scenarioConfig: legacyScenarioConfig({
+      registries: [{ id: "test", url: "https://registry.example/test/" }],
+    }),
+    workerIdentity: {},
+    publicFetch: async (input) =>
+      responseAt(String(input), "", { status: 403 }),
+  });
+  scheduler.contributions.set("legacy", {
+    contributorKey: "legacy",
+    scenarioRunId: RUN_ID,
+    dataspaceIds: ["legacy"],
+  });
+
+  try {
+    await assert.rejects(
+      () => scheduler.processSource(source),
+      (error) => error?.code === "marker-unavailable"
+    );
+    const legacy = store.getActiveEnvironmentalRun("legacy");
+    assert.equal(store.getActiveEnvironmentalRun(source.donorKey), null);
+    assert.equal(legacy.active, true);
+    assert.equal(legacy.requestState, "sent");
+    assert.equal(legacy.accessState, "unavailable");
+    assert.equal(legacy.lastErrorCode, "marker-unavailable");
+    assert.equal(scheduler.contributions.has("legacy"), false);
+  } finally {
+    store.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("protected public marker is an expected empty signal without run history", async () => {
+  for (const status of [401, 403]) {
+    const directory = mkdtempSync(
+      join(tmpdir(), `environmental-protected-marker-${status}-`)
+    );
+    const store = new WorkerDatabase(join(directory, "worker.sqlite"));
+    let serviceCalls = 0;
+    const scheduler = new EnvironmentalScenarioScheduler({
+      store,
+      authManager: {
+        runWithServiceFetch: async () => {
+          serviceCalls += 1;
+          throw new Error("service fetch must not run without a public marker");
+        },
+      },
+      scenarioConfig: legacyScenarioConfig(),
+      workerIdentity,
+      publicFetch: async (input) =>
+        responseAt(String(input), "", { status }),
+    });
+    scheduler.lastErrorCode = "refresh-failed";
+    try {
+      await scheduler.run();
+      assert.equal(scheduler.getPublicState().status, "idle", String(status));
+      assert.equal(scheduler.getHealth().lastErrorCode, null, String(status));
+      assert.equal(store.getActiveEnvironmentalRun(), null, String(status));
+      assert.equal(scheduler.contributions.size, 0, String(status));
+      assert.equal(serviceCalls, 0, String(status));
+    } finally {
+      store.db.close();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+});
+
+test("protected marker fails closed after a previously valid active run", async () => {
+  const directory = mkdtempSync(
+    join(tmpdir(), "environmental-protected-active-marker-")
+  );
+  const store = new WorkerDatabase(join(directory, "worker.sqlite"));
+  store.activateEnvironmentalRun({
+    ...publishedMarker(),
+    requestId: "request-sent",
+  });
+  store.claimEnvironmentalRequest(
+    RUN_ID,
+    "2026-08-20T12:01:00.000Z",
+    "legacy",
+    ["legacy"]
+  );
+  store.updateEnvironmentalRun(RUN_ID, {
+    requestState: "sent",
+    accessState: "ready",
+    lastSuccessAt: "2026-08-20T12:02:00.000Z",
+    sourceFingerprint: "sha256-prior-valid",
+  });
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store,
+    authManager: {
+      runWithServiceFetch: async () => {
+        throw new Error("service fetch must not run without a public marker");
+      },
+    },
+    scenarioConfig: legacyScenarioConfig(),
+    workerIdentity,
+    publicFetch: async (input) =>
+      responseAt(String(input), "", { status: 401 }),
+  });
+  scheduler.contributions.set("legacy", {
+    contributorKey: "legacy",
+    scenarioRunId: RUN_ID,
+    etag: '"activity-v1"',
+    fingerprint: "sha256-prior-valid",
+    activities: [],
+    dataspaceIds: ["legacy"],
+  });
+
+  try {
+    await scheduler.run();
+    const active = store.getActiveEnvironmentalRun();
+    assert.equal(scheduler.getPublicState().status, "idle");
+    assert.equal(scheduler.getHealth().lastErrorCode, "marker-unavailable");
+    assert.equal(scheduler.contributions.size, 0);
+    assert.equal(active.active, true);
+    assert.equal(active.requestState, "sent");
+    assert.equal(active.accessState, "unavailable");
+    assert.equal(active.lastErrorCode, "marker-unavailable");
+  } finally {
+    store.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("registry discovery bounds oversized input and returns a partial identity-safe result", async () => {
+  const firstRegistry = "https://registry.example/first/";
+  const skippedRegistry = "https://registry.example/skipped/";
+  const entries = Array.from(
+    { length: 6 },
+    (_, index) => `${firstRegistry}member-${index}.ttl`
+  );
+  const fetchedUrls = [];
+  const publicFetch = async (input) => {
+    const url = String(input).split("#", 1)[0];
+    fetchedUrls.push(url);
+    let body = "";
+    let status = 200;
+    if (url === firstRegistry) {
+      body = `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+        <${firstRegistry}> a ldp:BasicContainer ;
+          ldp:contains ${entries.map((entry) => `<${entry}>`).join(", ")} .`;
+    } else if (entries.includes(url)) {
+      const index = entries.indexOf(url);
+      body = `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+        <#it> foaf:member <https://pod.example/member-${index}/profile/card#me> .`;
+    } else {
+      const profileMatch = url.match(
+        /^https:\/\/pod\.example\/member-(\d+)\/profile\/card$/
+      );
+      if (profileMatch) {
+        const index = Number(profileMatch[1]);
+        const webId = `${url}#me`;
+        body = `@prefix pim: <http://www.w3.org/ns/pim/space#> .
+          <${webId}> pim:storage <https://pod.example/member-${index}/> .`;
+      } else {
+        status = 404;
+      }
+    }
+    return responseAt(url, body, {
+      status,
+      headers: { "Content-Type": "text/turtle" },
+    });
+  };
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store: {},
+    authManager: {
+      runWithServiceFetch: () => {
+        throw new Error("Public registry discovery must not use service auth.");
+      },
+    },
+    scenarioConfig: {
+      enabled: true,
+      registries: [
+        { id: "first", url: firstRegistry },
+        { id: "skipped", url: skippedRegistry },
+      ],
+      requestTimeoutMs: 1000,
+      maxRegistriesPerPoll: 1,
+      maxRegistryEntriesPerPoll: 3,
+      maxRegistryMembersPerPoll: 2,
+      discoveryTimeoutMs: 1000,
+    },
+    workerIdentity: {},
+    publicFetch,
+  });
+
+  const discovery = await scheduler.discoverSources();
+
+  assert.equal(discovery.complete, false);
+  assert.equal(discovery.sources.size, 2);
+  assert.equal(fetchedUrls.includes(skippedRegistry), false);
+  assert.equal(
+    fetchedUrls.filter((url) => entries.includes(url)).length,
+    2,
+    "entry work is conservatively capped by the smaller profile budget"
+  );
+  assert.equal(
+    fetchedUrls.filter((url) => /\/profile\/card$/.test(url)).length,
+    2,
+    "at most two member profiles may be fetched in one poll"
+  );
+  scheduler.sources.set("prior-source", {
+    donorKey: "prior-source",
+    ownerWebId: "https://private.example/prior/profile/card#me",
+    markerUrl: "https://private.example/prior/solid-tours/public/current-run.json",
+    dataUrlPrefix: "https://private.example/prior/solid-tours/runs/",
+    dataspaceIds: ["first"],
+  });
+  scheduler.reconcileSources(discovery.sources, discovery.complete);
+  assert.equal(
+    scheduler.sources.has("prior-source"),
+    true,
+    "partial discovery must retain previously known sources"
+  );
+  const publicState = JSON.stringify(scheduler.getPublicState());
+  assert.equal(publicState.includes("pod.example"), false);
+  assert.equal(publicState.includes("member-"), false);
+  assert.equal(publicState.includes("private.example"), false);
+});
+
+test("registry sweeps rotate through later members and eventually reconcile removals", async () => {
+  const registries = [
+    { id: "first", url: "https://registry.example/first/" },
+    { id: "second", url: "https://registry.example/second/" },
+  ];
+  const registryMembers = new Map(
+    registries.map((registry) => [
+      registry.url,
+      Array.from({ length: 3 }, (_, index) => ({
+        entry: `${registry.url}member-${index}.ttl`,
+        webId: `https://pod.example/${registry.id}-${index}/profile/card#me`,
+      })),
+    ])
+  );
+  let currentPoll = [];
+  const publicFetch = async (input) => {
+    const url = String(input).split("#", 1)[0];
+    currentPoll.push(url);
+    const registry = registries.find((candidate) => candidate.url === url);
+    if (registry) {
+      const entries = registryMembers.get(registry.url);
+      return responseAt(
+        url,
+        `@prefix ldp: <http://www.w3.org/ns/ldp#> .
+         <${url}> a ldp:BasicContainer ;
+           ldp:contains ${entries.map(({ entry }) => `<${entry}>`).join(", ")} .`,
+        { headers: { "Content-Type": "text/turtle" } }
+      );
+    }
+    const member = [...registryMembers.values()]
+      .flat()
+      .find(({ entry }) => entry === url);
+    if (member) {
+      return responseAt(
+        url,
+        `@prefix foaf: <http://xmlns.com/foaf/0.1/> .
+         <#it> foaf:member <${member.webId}> .`,
+        { headers: { "Content-Type": "text/turtle" } }
+      );
+    }
+    const profileMatch = url.match(
+      /^https:\/\/pod\.example\/(first|second)-(\d+)\/profile\/card$/
+    );
+    if (profileMatch) {
+      const webId = `${url}#me`;
+      return responseAt(
+        url,
+        `@prefix pim: <http://www.w3.org/ns/pim/space#> .
+         <${webId}> pim:storage <https://pod.example/${profileMatch[1]}-${profileMatch[2]}/> .`,
+        { headers: { "Content-Type": "text/turtle" } }
+      );
+    }
+    return responseAt(url, "", { status: 404 });
+  };
+  const archived = [];
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store: {
+      archiveActiveEnvironmentalRun: (reason, donorKey) => {
+        archived.push({ reason, donorKey });
+      },
+    },
+    authManager: {
+      runWithServiceFetch: () => {
+        throw new Error("Public registry discovery must not use service auth.");
+      },
+    },
+    scenarioConfig: {
+      enabled: true,
+      registries,
+      requestTimeoutMs: 1000,
+      maxRegistriesPerPoll: 1,
+      maxRegistryEntriesPerPoll: 2,
+      maxRegistryMembersPerPoll: 2,
+      discoveryTimeoutMs: 1000,
+    },
+    workerIdentity: {},
+    publicFetch,
+  });
+  const runSweep = async (maximumPolls = 8) => {
+    const seenByPoll = [];
+    for (let poll = 0; poll < maximumPolls; poll += 1) {
+      currentPoll = [];
+      const discovery = await scheduler.discoverSources();
+      scheduler.reconcileSources(discovery.sources, discovery.complete);
+      seenByPoll.push(
+        [...discovery.sources.values()].map(({ ownerWebId }) => ownerWebId)
+      );
+      assert.equal(
+        currentPoll.filter((url) => /member-\d+\.ttl$/.test(url)).length <= 2,
+        true
+      );
+      assert.equal(
+        currentPoll.filter((url) => /\/profile\/card$/.test(url)).length <= 2,
+        true
+      );
+      assert.equal(
+        currentPoll.filter((url) => registries.some(({ url: value }) => value === url)).length <= 1,
+        true
+      );
+      if (discovery.complete) return seenByPoll;
+    }
+    assert.fail("Registry sweep did not reach a complete reconciliation point.");
+  };
+
+  const firstSweep = await runSweep();
+  assert.equal(firstSweep.length, 4);
+  assert.equal(
+    firstSweep[1].includes("https://pod.example/second-0/profile/card#me"),
+    true,
+    "the later registry is visited on the next bounded poll"
+  );
+  assert.equal(scheduler.sources.size, 6);
+  const removedWebId = "https://pod.example/second-1/profile/card#me";
+  const removedDonorKey = [...scheduler.sources.values()].find(
+    ({ ownerWebId }) => ownerWebId === removedWebId
+  ).donorKey;
+  registryMembers.set(
+    registries[1].url,
+    registryMembers
+      .get(registries[1].url)
+      .filter(({ webId }) => webId !== removedWebId)
+  );
+
+  await runSweep();
+
+  assert.equal(scheduler.sources.size, 5);
+  assert.deepEqual(archived, [
+    { reason: "registry-member-missing", donorKey: removedDonorKey },
+  ]);
+  const publicHealth = JSON.stringify(scheduler.getHealth());
+  assert.equal(publicHealth.includes("pod.example"), false);
+  assert.equal(publicHealth.includes("second-1"), false);
+  assert.equal(publicHealth.includes(removedDonorKey), false);
+});
+
+test("registry discovery enforces one overall poll deadline", async () => {
+  const registry = "https://registry.example/slow/";
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store: {},
+    authManager: {
+      runWithServiceFetch: () => {
+        throw new Error("Public registry discovery must not use service auth.");
+      },
+    },
+    scenarioConfig: {
+      enabled: true,
+      registries: [{ id: "slow", url: registry }],
+      requestTimeoutMs: 1000,
+      discoveryTimeoutMs: 20,
+    },
+    workerIdentity: {},
+    publicFetch: (_input, { signal } = {}) =>
+      new Promise((resolve, reject) => {
+        const abort = () => {
+          const error = new Error("aborted");
+          error.name = "AbortError";
+          reject(error);
+        };
+        if (signal?.aborted) abort();
+        else signal?.addEventListener("abort", abort, { once: true });
+      }),
+  });
+  const startedAt = Date.now();
+
+  const discovery = await scheduler.discoverSources();
+
+  assert.equal(discovery.complete, false);
+  assert.equal(discovery.sources.size, 0);
+  assert.equal(Date.now() - startedAt < 500, true);
+});
+
+test("registry discovery deadline remains active after response headers arrive", async () => {
+  const registry = "https://registry.example/stalled-body/";
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store: {},
+    authManager: {
+      runWithServiceFetch: () => {
+        throw new Error("Public registry discovery must not use service auth.");
+      },
+    },
+    scenarioConfig: {
+      enabled: true,
+      registries: [{ id: "stalled", url: registry }],
+      requestTimeoutMs: 1000,
+      discoveryTimeoutMs: 20,
+    },
+    workerIdentity: {},
+    publicFetch: async (input, { signal } = {}) => {
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              "@prefix ldp: <http://www.w3.org/ns/ldp#> .\n"
+            )
+          );
+          signal?.addEventListener(
+            "abort",
+            () => controller.error(new Error("aborted")),
+            { once: true }
+          );
+        },
+      });
+      const response = new Response(body, {
+        status: 200,
+        headers: { "Content-Type": "text/turtle" },
+      });
+      Object.defineProperty(response, "url", { value: String(input) });
+      return response;
+    },
+  });
+  const startedAt = Date.now();
+
+  const discovery = await scheduler.discoverSources();
+
+  assert.equal(discovery.complete, false);
+  assert.equal(discovery.sources.size, 0);
+  assert.equal(Date.now() - startedAt < 500, true);
+});
+
+test("scheduler shows Hannah walking plus user B cycling as one route-level aggregate", async () => {
   const directory = mkdtempSync(join(tmpdir(), "environmental-multi-scheduler-"));
   const store = new WorkerDatabase(join(directory, "worker.sqlite"));
   const runA = "123e4567-e89b-42d3-a456-426614174030";
@@ -101,8 +793,8 @@ test("multi-donor scheduler aggregates reversed routes and revokes one donor onl
     dataspaceIds: ["test"],
     runId,
   });
-  const sourceA = source("alice", "donor-a", runA);
-  const sourceB = source("bob", "donor-b", runB);
+  const sourceA = source("hannah", "donor-a", runA);
+  const sourceB = source("user-b", "donor-b", runB);
   const activityUrl = (item) =>
     `${item.dataUrlPrefix}${item.runId}/activity.geojson`;
   const markerFor = (item) => ({
@@ -152,9 +844,11 @@ test("multi-donor scheduler aggregates reversed routes and revokes one donor onl
       }
       return responseAt(
         url,
-        activityBundle(activitySource.runId, {
-          reverse: activitySource.donorKey === "donor-b",
-        }),
+        singleActivityBundle(
+          activitySource.runId,
+          activitySource.donorKey === "donor-a" ? "walking" : "cycling",
+          { reverse: activitySource.donorKey === "donor-b" }
+        ),
         {
           status: 200,
           headers: {
@@ -214,10 +908,14 @@ test("multi-donor scheduler aggregates reversed routes and revokes one donor onl
     await scheduler.run();
     const ready = scheduler.getPublicState("test");
     assert.equal(ready.status, "ready");
-    assert.equal(ready.routes.length, 2);
-    assert.equal(ready.routes.every((route) => route.aggregate.contributorCount === 2), true);
+    assert.equal(ready.routes.length, 1);
+    assert.equal(ready.routes[0].aggregate.contributorCount, 2);
+    assert.equal(ready.routes[0].aggregate.activityCount, 2);
+    assert.equal(ready.routes[0].aggregate.distanceKm, 2.3);
+    assert.equal(ready.routes[0].aggregate.walking, null);
+    assert.equal(ready.routes[0].aggregate.cycling, null);
     const serialized = JSON.stringify(ready);
-    for (const secret of ["alice", "bob", "donor-a", "donor-b", runA, runB, "pod.example"]) {
+    for (const secret of ["hannah", "user-b", "donor-a", "donor-b", runA, runB, "pod.example"]) {
       assert.equal(serialized.includes(secret), false, secret);
     }
     const invalidPartition = scheduler.getPublicState("__proto__");
@@ -239,7 +937,7 @@ test("multi-donor scheduler aggregates reversed routes and revokes one donor onl
   }
 });
 
-test("scheduler posts once, publishes after ACL grant, and clears on revoke/reset", async () => {
+test("single-donor scheduler stays private while caching grant, revoke, and reset state", async () => {
   const directory = mkdtempSync(join(tmpdir(), "environmental-scheduler-"));
   const store = new WorkerDatabase(join(directory, "worker.sqlite"));
   let marker = publishedMarker();
@@ -328,7 +1026,7 @@ test("scheduler posts once, publishes after ACL grant, and clears on revoke/rese
       dataUrlPrefix: DATA_PREFIX,
       maxBytes: 2_097_152,
       requestTimeoutMs: 1000,
-      minDonorsPerRoute: 1,
+      minDonorsPerRoute: 2,
     },
     workerIdentity: {
       webId: "https://pod.example/worker/profile/card#me",
@@ -341,7 +1039,9 @@ test("scheduler posts once, publishes after ACL grant, and clears on revoke/rese
 
   try {
     await scheduler.run();
-    assert.equal(scheduler.getPublicState().status, "waiting-for-consent");
+    assert.equal(scheduler.getPublicState().status, "idle");
+    assert.equal(scheduler.getPublicState().routes, null);
+    assert.equal(store.getActiveEnvironmentalRun().accessState, "waiting");
     assert.equal(inboxPosts, 1);
     assert.match(requestBody, /sdm:requestedMode acl:Read/);
 
@@ -350,26 +1050,14 @@ test("scheduler posts once, publishes after ACL grant, and clears on revoke/rese
 
     granted = true;
     await scheduler.run();
-    const ready = scheduler.getPublicState();
-    assert.equal(ready.status, "ready");
-    assert.equal(ready.schemaVersion, 2);
-    assert.equal(ready.routes.length, 2);
-    assert.equal(ready.routes[0].track.type, "MultiLineString");
-    assert.equal(
-      ready.routes.some(
-        (route) => route.aggregate.walking?.averageEstimatedSteps === 3000
-      ),
-      true
-    );
-    assert.equal(ready.routes[0].aggregate.notice, "derived-not-measured");
-    const serialized = JSON.stringify(ready);
-    assert.equal(serialized.includes("private tour name"), false);
-    assert.equal(serialized.includes(ACTIVITY_URL), false);
-    assert.equal(serialized.includes(OWNER_WEBID), false);
+    assert.equal(scheduler.getPublicState().status, "idle");
+    assert.equal(scheduler.getPublicState().routes, null);
+    assert.equal(scheduler.contributions.size, 1);
+    assert.equal(store.getActiveEnvironmentalRun().accessState, "ready");
     assert.equal(fullActivityGets, 1);
 
     await scheduler.run();
-    assert.equal(scheduler.getPublicState().status, "ready");
+    assert.equal(scheduler.getPublicState().status, "idle");
     assert.equal(conditionalActivityGets, 1);
 
     const restartedScheduler = new EnvironmentalScenarioScheduler({
@@ -382,22 +1070,21 @@ test("scheduler posts once, publishes after ACL grant, and clears on revoke/rese
       publicFetch,
     });
     await restartedScheduler.run();
-    assert.equal(restartedScheduler.getPublicState().status, "ready");
+    assert.equal(restartedScheduler.getPublicState().status, "idle");
+    assert.equal(restartedScheduler.contributions.size, 1);
     assert.equal(fullActivityGets, 2, "restart must rehydrate without a 304");
 
     activityChanged = true;
     await restartedScheduler.run();
-    assert.equal(
-      restartedScheduler.getPublicState().status,
-      "invalid",
-      "a published run snapshot must be immutable"
-    );
+    assert.equal(restartedScheduler.getPublicState().status, "idle");
+    assert.equal(restartedScheduler.contributions.size, 0);
+    assert.equal(restartedScheduler.getHealth().lastErrorCode, "snapshot-mutated");
 
     granted = false;
     await restartedScheduler.run();
-    const revoked = restartedScheduler.getPublicState();
-    assert.equal(revoked.status, "revoked");
-    assert.equal(revoked.routes, null);
+    assert.equal(restartedScheduler.getPublicState().status, "idle");
+    assert.equal(restartedScheduler.getPublicState().routes, null);
+    assert.equal(store.getActiveEnvironmentalRun().accessState, "revoked");
     assert.equal(inboxPosts, 1);
 
     marker = {
@@ -436,7 +1123,7 @@ test("scheduler refuses a scenario resource that is anonymously readable", async
       dataUrlPrefix: DATA_PREFIX,
       maxBytes: 2_097_152,
       requestTimeoutMs: 1000,
-      minDonorsPerRoute: 1,
+      minDonorsPerRoute: 2,
     },
     workerIdentity: {
       webId: "https://pod.example/worker/profile/card#me",
@@ -463,8 +1150,9 @@ test("scheduler refuses a scenario resource that is anonymously readable", async
   try {
     await scheduler.run();
     const state = scheduler.getPublicState();
-    assert.equal(state.status, "invalid");
+    assert.equal(state.status, "idle");
     assert.equal(state.routes, null);
+    assert.equal(scheduler.getHealth().lastErrorCode, "resource-is-public");
     assert.equal(serviceCalls, 0);
     assert.equal(store.getActiveEnvironmentalRun().requestState, "not-requested");
   } finally {

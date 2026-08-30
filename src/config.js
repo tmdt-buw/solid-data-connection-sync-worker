@@ -6,11 +6,15 @@ const env = (...names) => {
   return "";
 };
 
-const integerEnv = (names, fallback, { min = 0 } = {}) => {
+const integerEnv = (
+  names,
+  fallback,
+  { min = 0, max = Number.POSITIVE_INFINITY } = {}
+) => {
   const raw = env(...(Array.isArray(names) ? names : [names]));
   if (raw === undefined || raw === "") return fallback;
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < min) return fallback;
+  if (!Number.isInteger(value) || value < min || value > max) return fallback;
   return value;
 };
 
@@ -253,8 +257,8 @@ export const config = {
     registries: environmentalRegistries,
     minDonorsPerRoute: integerEnv(
       "ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE",
-      3,
-      { min: 3 }
+      2,
+      { min: 2 }
     ),
     maxBytes: integerEnv("ENVIRONMENTAL_SCENARIO_MAX_BYTES", 2_097_152, {
       min: 1024,
@@ -263,6 +267,26 @@ export const config = {
       "ENVIRONMENTAL_SCENARIO_REQUEST_TIMEOUT_MS",
       20_000,
       { min: 1000 }
+    ),
+    maxRegistriesPerPoll: integerEnv(
+      "ENVIRONMENTAL_SCENARIO_MAX_REGISTRIES_PER_POLL",
+      8,
+      { min: 1, max: 32 }
+    ),
+    maxRegistryEntriesPerPoll: integerEnv(
+      "ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_ENTRIES_PER_POLL",
+      64,
+      { min: 2, max: 512 }
+    ),
+    maxRegistryMembersPerPoll: integerEnv(
+      "ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_MEMBERS_PER_POLL",
+      32,
+      { min: 2, max: 256 }
+    ),
+    discoveryTimeoutMs: integerEnv(
+      "ENVIRONMENTAL_SCENARIO_DISCOVERY_TIMEOUT_MS",
+      25_000,
+      { min: 1000, max: 60_000 }
     ),
   },
   statistics: {

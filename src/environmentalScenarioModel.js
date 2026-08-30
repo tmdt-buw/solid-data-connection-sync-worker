@@ -348,7 +348,7 @@ const average = (total, count, digits = 1) =>
  */
 export function aggregateEnvironmentalContributions(
   contributions,
-  { minDonorsPerRoute = 3 } = {}
+  { minDonorsPerRoute = 2 } = {}
 ) {
   const groups = new Map();
   for (const contribution of contributions || []) {
@@ -408,14 +408,9 @@ export function aggregateEnvironmentalContributions(
     }
   }
 
-  const threshold = Math.max(1, Number(minDonorsPerRoute) || 3);
+  const threshold = Math.max(2, Number(minDonorsPerRoute) || 2);
   return [...groups.values()]
-    .filter(
-      (group) =>
-        group.contributorKeys.size >= threshold &&
-        (group.walking.contributorKeys.size >= threshold ||
-          group.cycling.contributorKeys.size >= threshold)
-    )
+    .filter((group) => group.contributorKeys.size >= threshold)
     .sort((left, right) => left.routeKey.localeCompare(right.routeKey))
     .map((group) => {
       const walkingVisible = group.walking.contributorKeys.size >= threshold;
@@ -456,24 +451,14 @@ export function aggregateEnvironmentalContributions(
             },
           }
         : null;
-      const visibleContributors = new Set([
-        ...(walkingVisible ? group.walking.contributorKeys : []),
-        ...(cyclingVisible ? group.cycling.contributorKeys : []),
-      ]);
-      const visibleActivityCount =
-        (walkingVisible ? group.walking.count : 0) +
-        (cyclingVisible ? group.cycling.count : 0);
-      const visibleDistanceMeters =
-        (walkingVisible ? group.walking.distanceMeters : 0) +
-        (cyclingVisible ? group.cycling.distanceMeters : 0);
       return {
         routeKey: group.routeKey,
         track: group.track,
         aggregate: {
-          contributorCount: visibleContributors.size,
-          activityCount: visibleActivityCount,
+          contributorCount: group.contributorKeys.size,
+          activityCount: group.activityCount,
           distanceKm: rounded(
-            visibleDistanceMeters / visibleActivityCount / 1000,
+            group.distanceMetersTotal / group.activityCount / 1000,
             1
           ),
           walking,

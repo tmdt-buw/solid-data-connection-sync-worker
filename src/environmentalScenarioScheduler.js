@@ -25,6 +25,19 @@ const COMBINED_DATASPACE = "";
 const REGISTRY_DISCOVERY_CONCURRENCY = 4;
 const REGISTRY_ENTRY_CONCURRENCY = 8;
 const PROFILE_DISCOVERY_CONCURRENCY = 8;
+const ENVIRONMENTAL_DISCOVERY_MAX_RDF_BYTES = 2_097_152;
+const ENVIRONMENTAL_DISCOVERY_DEFAULTS = Object.freeze({
+  maxRegistriesPerPoll: 8,
+  maxRegistryEntriesPerPoll: 64,
+  maxRegistryMembersPerPoll: 32,
+  discoveryTimeoutMs: 25_000,
+});
+const ENVIRONMENTAL_DISCOVERY_HARD_LIMITS = Object.freeze({
+  maxRegistriesPerPoll: 32,
+  maxRegistryEntriesPerPoll: 512,
+  maxRegistryMembersPerPoll: 256,
+  discoveryTimeoutMs: 60_000,
+});
 
 const emptyPublicState = (status = "idle", now = new Date()) => ({
   schemaVersion: 2,
@@ -57,6 +70,104 @@ const fetchWithTimeout = async (fetch, url, options, timeoutMs) => {
   }
 };
 
+const discoveryError = (code) => {
+  const error = new Error("Environmental registry discovery failed.");
+  error.code = code;
+  return error;
+};
+
+const readDiscoveryBodyLimited = async (response, signal, maxBytes) => {
+  if (!response.body) return null;
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let rejectOnAbort;
+  const aborted = new Promise((_, reject) => {
+    rejectOnAbort = () => reject(discoveryError("registry-discovery-timeout"));
+    signal.addEventListener("abort", rejectOnAbort, { once: true });
+  });
+  try {
+    if (signal.aborted) throw discoveryError("registry-discovery-timeout");
+    while (true) {
+      const { done, value } = await Promise.race([reader.read(), aborted]);
+      if (done) break;
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+      total += bytes.byteLength;
+      if (total > maxBytes) {
+        void reader.cancel().catch(() => {});
+        throw discoveryError("registry-discovery-response-too-large");
+      }
+      chunks.push(Buffer.from(bytes));
+    }
+    return Buffer.concat(chunks, total);
+  } finally {
+    signal.removeEventListener("abort", rejectOnAbort);
+    try {
+      reader.releaseLock();
+    } catch {
+      // The stream may already be errored or cancelled.
+    }
+  }
+};
+
+// Buffering is intentional for the small public RDF discovery documents. It
+// keeps the abort deadline active until the body has actually been consumed and
+// gives the Inrupt parser a hard byte bound rather than only limiting references
+// after an arbitrarily large container was already parsed.
+const fetchDiscoveryResponse = async (
+  fetch,
+  input,
+  options,
+  timeoutMs,
+  maxBytes = ENVIRONMENTAL_DISCOVERY_MAX_RDF_BYTES
+) => {
+  const controller = new AbortController();
+  const callerSignal = options?.signal;
+  const abortFromCaller = () => controller.abort(callerSignal?.reason);
+  if (callerSignal?.aborted) abortFromCaller();
+  else callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(input, {
+      ...options,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    const bytes = await readDiscoveryBodyLimited(
+      response,
+      controller.signal,
+      maxBytes
+    );
+    const headers = new Headers(response.headers);
+    headers.delete("content-encoding");
+    headers.delete("content-length");
+    headers.delete("transfer-encoding");
+    const bodyForbidden = [101, 204, 205, 304].includes(response.status);
+    const buffered = new Response(bodyForbidden ? null : bytes, {
+      status: response.status,
+      statusText: response.statusText,
+      headers,
+    });
+    const inputUrl =
+      typeof input === "string" || input instanceof URL
+        ? String(input)
+        : String(input?.url || "");
+    Object.defineProperty(buffered, "url", {
+      configurable: true,
+      value: response.url || inputUrl.split("#", 1)[0],
+    });
+    return buffered;
+  } catch (error) {
+    if (controller.signal.aborted && !callerSignal?.aborted) {
+      throw discoveryError("registry-discovery-timeout");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeout);
+    callerSignal?.removeEventListener("abort", abortFromCaller);
+  }
+};
+
 const isRedirect = (response) => response.status >= 300 && response.status < 400;
 const donorKeyForWebId = (webId) =>
   createHash("sha256").update(String(webId)).digest("hex");
@@ -79,6 +190,50 @@ const mapWithBoundedConcurrency = async (items, concurrency, action) => {
     })
   );
   return results;
+};
+
+const boundedDiscoveryInteger = (value, fallback, hardMaximum) => {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) return fallback;
+  return Math.min(parsed, hardMaximum);
+};
+
+const environmentalDiscoveryBounds = (scenarioConfig = {}) => ({
+  maxRegistriesPerPoll: boundedDiscoveryInteger(
+    scenarioConfig.maxRegistriesPerPoll,
+    ENVIRONMENTAL_DISCOVERY_DEFAULTS.maxRegistriesPerPoll,
+    ENVIRONMENTAL_DISCOVERY_HARD_LIMITS.maxRegistriesPerPoll
+  ),
+  maxRegistryEntriesPerPoll: boundedDiscoveryInteger(
+    scenarioConfig.maxRegistryEntriesPerPoll,
+    ENVIRONMENTAL_DISCOVERY_DEFAULTS.maxRegistryEntriesPerPoll,
+    ENVIRONMENTAL_DISCOVERY_HARD_LIMITS.maxRegistryEntriesPerPoll
+  ),
+  maxRegistryMembersPerPoll: boundedDiscoveryInteger(
+    scenarioConfig.maxRegistryMembersPerPoll,
+    ENVIRONMENTAL_DISCOVERY_DEFAULTS.maxRegistryMembersPerPoll,
+    ENVIRONMENTAL_DISCOVERY_HARD_LIMITS.maxRegistryMembersPerPoll
+  ),
+  discoveryTimeoutMs: boundedDiscoveryInteger(
+    scenarioConfig.discoveryTimeoutMs,
+    ENVIRONMENTAL_DISCOVERY_DEFAULTS.discoveryTimeoutMs,
+    ENVIRONMENTAL_DISCOVERY_HARD_LIMITS.discoveryTimeoutMs
+  ),
+});
+
+const mergeDiscoverySource = (target, source) => {
+  const prior = target.get(source.donorKey);
+  target.set(
+    source.donorKey,
+    prior
+      ? {
+          ...source,
+          dataspaceIds: [
+            ...new Set([...prior.dataspaceIds, ...source.dataspaceIds]),
+          ].sort(),
+        }
+      : source
+  );
 };
 
 const sourceForMember = (ownerWebId, podRoot, dataspaceIds) => {
@@ -110,14 +265,6 @@ const sourceForMember = (ownerWebId, podRoot, dataspaceIds) => {
   };
 };
 
-const statePriority = [
-  "waiting-for-consent",
-  "invalid",
-  "revoked",
-  "unavailable",
-  "idle",
-];
-
 export class EnvironmentalScenarioScheduler {
   constructor({
     store,
@@ -141,6 +288,7 @@ export class EnvironmentalScenarioScheduler {
     this.timer = null;
     this.initialTimer = null;
     this.running = false;
+    this.discoverySweep = null;
     this.sources = new Map();
     this.contributions = new Map();
     this.sourceStatuses = new Map();
@@ -229,13 +377,12 @@ export class EnvironmentalScenarioScheduler {
   failClosedPublicStates(status = "unavailable") {
     const dataspaceIds = new Set([
       COMBINED_DATASPACE,
-      ...this.publicStates.keys(),
+      ...[...this.publicStates.keys()].filter(
+        (id) => !this.hasRegistryDiscovery() || id !== "legacy"
+      ),
     ]);
     for (const source of this.sources.values()) {
       source.dataspaceIds.forEach((id) => dataspaceIds.add(id));
-    }
-    for (const contribution of this.contributions.values()) {
-      contribution.dataspaceIds.forEach((id) => dataspaceIds.add(id));
     }
     const now = this.now();
     this.publicStates = new Map(
@@ -283,79 +430,204 @@ export class EnvironmentalScenarioScheduler {
     };
   }
 
+  allowsLegacyRekey(source) {
+    if (!this.hasRegistryDiscovery()) return false;
+    const formerOwnerWebId = normalizeEnvironmentalResourceUrl(
+      this.config?.ownerWebId,
+      { allowHash: true }
+    );
+    const discoveredOwnerWebId = normalizeEnvironmentalResourceUrl(
+      source?.ownerWebId,
+      { allowHash: true }
+    );
+    return Boolean(
+      formerOwnerWebId &&
+        discoveredOwnerWebId === formerOwnerWebId &&
+        source?.donorKey === donorKeyForWebId(formerOwnerWebId)
+    );
+  }
+
+  discoverySweepSignature() {
+    return createHash("sha256")
+      .update(
+        JSON.stringify(
+          this.config.registries.map(({ id, url }) => ({ id, url }))
+        )
+      )
+      .digest("hex");
+  }
+
+  currentDiscoverySweep() {
+    const signature = this.discoverySweepSignature();
+    if (this.discoverySweep?.signature === signature) return this.discoverySweep;
+    this.discoverySweep = {
+      signature,
+      nextRegistryIndex: 0,
+      failed: false,
+      sources: new Map(),
+      registries: this.config.registries.map((registry) => ({
+        registry,
+        entryOffset: 0,
+        revision: "",
+        complete: false,
+      })),
+    };
+    return this.discoverySweep;
+  }
+
+  selectDiscoveryRegistries(sweep, maximum) {
+    const selected = [];
+    const total = sweep.registries.length;
+    let inspected = 0;
+    while (inspected < total && selected.length < maximum) {
+      const index = (sweep.nextRegistryIndex + inspected) % total;
+      if (!sweep.registries[index].complete) selected.push(index);
+      inspected += 1;
+    }
+    if (selected.length) {
+      sweep.nextRegistryIndex = (selected[selected.length - 1] + 1) % total;
+    }
+    return selected;
+  }
+
   async discoverSources() {
     if (!this.hasRegistryDiscovery()) {
       return { sources: new Map([["legacy", this.legacySource()]]), complete: true };
     }
-    const sources = new Map();
-    let complete = true;
-    await this.authManager.runWithServiceFetch(
-      async (solidFetch) => {
-        const timedFetch = (input, options = {}) =>
-          fetchWithTimeout(
-            solidFetch,
-            input,
-            options,
-            this.config.requestTimeoutMs
-          );
-        const registryResults = await mapWithBoundedConcurrency(
-          this.config.registries,
-          REGISTRY_DISCOVERY_CONCURRENCY,
-          async (registry) => {
-            let entryError = false;
-            try {
-              const members = await listRegistryMembers(registry.url, timedFetch, {
-                concurrency: REGISTRY_ENTRY_CONCURRENCY,
-                onEntryError: () => {
-                  entryError = true;
-                },
-              });
-              if (entryError) complete = false;
-              return { registry, members };
-            } catch {
-              complete = false;
-              return { registry, members: [] };
-            }
-          }
-        );
-
-        const memberDataspaces = new Map();
-        for (const { registry, members } of registryResults) {
-          for (const ownerWebId of members) {
-            const ids = memberDataspaces.get(ownerWebId) || new Set();
-            ids.add(registry.id);
-            memberDataspaces.set(ownerWebId, ids);
-          }
-        }
-
-        const profiles = await mapWithBoundedConcurrency(
-          memberDataspaces.entries(),
-          PROFILE_DISCOVERY_CONCURRENCY,
-          async ([ownerWebId, dataspaceIds]) => {
-            try {
-              const resources = await discoverMemberResources(
-                ownerWebId,
-                timedFetch
-              );
-              return { ownerWebId, dataspaceIds: [...dataspaceIds], resources };
-            } catch {
-              complete = false;
-              return { ownerWebId, dataspaceIds: [...dataspaceIds], resources: null };
-            }
-          }
-        );
-        for (const { ownerWebId, dataspaceIds, resources } of profiles) {
-          if (!resources?.podRoot) continue;
-          const source = sourceForMember(
-            ownerWebId,
-            resources.podRoot,
-            dataspaceIds
-          );
-          if (source) sources.set(source.donorKey, source);
-        }
-      },
-      { retryOnAuthError: true }
+    const bounds = environmentalDiscoveryBounds(this.config);
+    const sweep = this.currentDiscoverySweep();
+    const entryBudget = Math.min(
+      bounds.maxRegistryEntriesPerPoll,
+      bounds.maxRegistryMembersPerPoll
     );
+    const selectedIndexes = this.selectDiscoveryRegistries(
+      sweep,
+      Math.min(bounds.maxRegistriesPerPoll, entryBudget)
+    );
+    if (!selectedIndexes.length) {
+      const complete = !sweep.failed;
+      const sources = new Map(sweep.sources);
+      this.discoverySweep = null;
+      return { sources, complete };
+    }
+    const baseEntryQuota = Math.floor(entryBudget / selectedIndexes.length);
+    const extraEntryQuotas = entryBudget % selectedIndexes.length;
+    const discoveryDeadline = Date.now() + bounds.discoveryTimeoutMs;
+    // Dataspace registries, their member documents, and WebID profiles are
+    // deliberately public discovery resources. Reading them through the
+    // long-lived service session made discovery depend on an OIDC access token:
+    // per-registry/profile error isolation swallowed an expired-token response,
+    // so runWithServiceFetch could not refresh the session and donors could be
+    // skipped indefinitely. Keep authenticated fetches for the restricted
+    // donation and Inbox operations, but discover public identities anonymously.
+    const timedFetch = (input, options = {}) => {
+      const remainingMs = discoveryDeadline - Date.now();
+      if (remainingMs <= 0) {
+        throw discoveryError("registry-discovery-timeout");
+      }
+      const configuredRequestMs = Number(this.config.requestTimeoutMs);
+      const requestMs =
+        Number.isFinite(configuredRequestMs) && configuredRequestMs > 0
+          ? configuredRequestMs
+          : remainingMs;
+      return fetchDiscoveryResponse(
+        this.publicFetch,
+        input,
+        options,
+        Math.min(requestMs, remainingMs)
+      );
+    };
+    const registryResults = await mapWithBoundedConcurrency(
+      selectedIndexes,
+      REGISTRY_DISCOVERY_CONCURRENCY,
+      async (stateIndex, selectedIndex) => {
+        const state = sweep.registries[stateIndex];
+        let entryError = false;
+        const maxEntries =
+          baseEntryQuota + (selectedIndex < extraEntryQuotas ? 1 : 0);
+        try {
+          const page = await listRegistryMembers(
+            state.registry.url,
+            timedFetch,
+            {
+              concurrency: REGISTRY_ENTRY_CONCURRENCY,
+              entryOffset: state.entryOffset,
+              includePage: true,
+              maxEntries,
+              maxMembers: maxEntries,
+              onEntryError: () => {
+                entryError = true;
+              },
+            }
+          );
+          return { state, page, entryError };
+        } catch {
+          sweep.failed = true;
+          return { state, page: null, entryError: true };
+        }
+      }
+    );
+
+    let revisionChanged = false;
+    const memberDataspaces = new Map();
+    for (const { state, page, entryError } of registryResults) {
+      if (!page) continue;
+      if (state.revision && state.revision !== page.revision) {
+        revisionChanged = true;
+        continue;
+      }
+      state.revision = page.revision;
+      state.entryOffset = page.nextEntryOffset;
+      state.complete = page.complete;
+      if (entryError) sweep.failed = true;
+      for (const ownerWebId of page.members) {
+        const ids = memberDataspaces.get(ownerWebId) || new Set();
+        ids.add(state.registry.id);
+        memberDataspaces.set(ownerWebId, ids);
+      }
+    }
+    if (revisionChanged) {
+      // Offset pagination is only reconciled against one stable registry
+      // snapshot. A changed container starts a fresh sweep and cannot cause an
+      // existing donor to be archived from a shifted page.
+      this.discoverySweep = null;
+      return { sources: new Map(), complete: false };
+    }
+
+    const pollSources = new Map();
+    const profiles = await mapWithBoundedConcurrency(
+      memberDataspaces.entries(),
+      PROFILE_DISCOVERY_CONCURRENCY,
+      async ([ownerWebId, dataspaceIds]) => {
+        try {
+          const resources = await discoverMemberResources(ownerWebId, timedFetch);
+          return { ownerWebId, dataspaceIds: [...dataspaceIds], resources };
+        } catch {
+          sweep.failed = true;
+          return { ownerWebId, dataspaceIds: [...dataspaceIds], resources: null };
+        }
+      }
+    );
+    for (const { ownerWebId, dataspaceIds, resources } of profiles) {
+      if (!resources?.podRoot) continue;
+      const source = sourceForMember(
+        ownerWebId,
+        resources.podRoot,
+        dataspaceIds
+      );
+      if (!source) {
+        sweep.failed = true;
+        continue;
+      }
+      mergeDiscoverySource(pollSources, source);
+      mergeDiscoverySource(sweep.sources, source);
+    }
+
+    const sweepFinished = sweep.registries.every((state) => state.complete);
+    if (!sweepFinished) return { sources: pollSources, complete: false };
+    const complete = !sweep.failed && Date.now() < discoveryDeadline;
+    const sources = new Map(sweep.sources);
+    this.discoverySweep = null;
     return { sources, complete };
   }
 
@@ -394,6 +666,9 @@ export class EnvironmentalScenarioScheduler {
     this.running = true;
     try {
       this.validateConfiguration();
+      // A completed poll owns the current health result. Expected absent public
+      // markers must be able to clear an error left by a previous poll.
+      this.lastErrorCode = "";
       const discovery = await this.discoverSources();
       this.reconcileSources(discovery.sources, discovery.complete);
       for (const source of this.sources.values()) {
@@ -430,7 +705,20 @@ export class EnvironmentalScenarioScheduler {
       },
       this.config.requestTimeoutMs
     );
+    if (response.status === 401 || response.status === 403) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Best effort only.
+      }
+      return { missing: false, unavailable: true, marker: null };
+    }
     if (response.status === 404 || response.status === 410) {
+      try {
+        await response.body?.cancel();
+      } catch {
+        // Best effort only.
+      }
       return { missing: true, marker: null };
     }
     if (!response.ok || isRedirect(response)) throw responseError(response.status);
@@ -503,6 +791,42 @@ export class EnvironmentalScenarioScheduler {
 
   async processSource(source) {
     const markerResult = await this.loadMarker(source);
+    if (markerResult.unavailable) {
+      const active = this.store.getActiveEnvironmentalRun(source.donorKey);
+      const guardedLegacyDonor = !active && this.allowsLegacyRekey(source);
+      const legacyActive = guardedLegacyDonor
+        ? this.store.getActiveEnvironmentalRun("legacy")
+        : null;
+      const historyRun = active || legacyActive;
+      const historyDonorKey = active ? source.donorKey : "legacy";
+      const hadValidContribution =
+        this.contributions.has(source.donorKey) ||
+        (guardedLegacyDonor && this.contributions.has("legacy"));
+      this.contributions.delete(source.donorKey);
+      if (guardedLegacyDonor) this.contributions.delete("legacy");
+      if (!historyRun && !hadValidContribution) {
+        // Registry membership does not imply that a Pod publishes Solid Tours.
+        // A protected/non-public marker is therefore an expected empty signal
+        // until this donor has an active or previously valid run.
+        this.setSourceStatus(source, "idle");
+        return;
+      }
+      if (historyRun) {
+        this.store.updateEnvironmentalRun(
+          historyRun.scenarioRunId,
+          {
+            accessState: "unavailable",
+            lastCheckedAt: this.now().toISOString(),
+            lastErrorCode: "marker-unavailable",
+          },
+          historyDonorKey
+        );
+      }
+      this.setSourceStatus(source, "unavailable");
+      const error = new Error("Environmental scenario marker is unavailable.");
+      error.code = "marker-unavailable";
+      throw error;
+    }
     if (markerResult.missing || markerResult.marker.status === "reset") {
       this.store.archiveActiveEnvironmentalRun(
         markerResult.missing ? "marker-missing" : "marker-reset",
@@ -518,6 +842,7 @@ export class EnvironmentalScenarioScheduler {
       donorKey: source.donorKey,
       dataspaceIds: source.dataspaceIds,
       requestId: randomUUID(),
+      allowLegacyRekey: this.allowsLegacyRekey(source),
     });
     if (activation.outcome === "replay") {
       this.contributions.delete(source.donorKey);
@@ -662,7 +987,6 @@ export class EnvironmentalScenarioScheduler {
       source.donorKey
     );
     this.setSourceStatus(source, "ready");
-    this.lastErrorCode = "";
   }
 
   rebuildPublicStates() {
@@ -670,9 +994,10 @@ export class EnvironmentalScenarioScheduler {
     for (const source of this.sources.values()) {
       source.dataspaceIds.forEach((id) => dataspaceIds.add(id));
     }
-    for (const contribution of this.contributions.values()) {
-      contribution.dataspaceIds.forEach((id) => dataspaceIds.add(id));
-    }
+    // Public partitions follow current registry discovery. A migrated legacy
+    // contribution intentionally retains its frozen ["legacy"] consent scope;
+    // in registry mode it may feed only the combined state, never a newly
+    // discovered dataspace partition.
     const now = this.now();
     const states = new Map();
     for (const dataspaceId of dataspaceIds) {
@@ -684,21 +1009,15 @@ export class EnvironmentalScenarioScheduler {
       );
       const routes = limitPublicEnvironmentalRoutes(
         aggregateEnvironmentalContributions(contributions, {
-          minDonorsPerRoute: this.config.minDonorsPerRoute || 3,
+          minDonorsPerRoute: this.config.minDonorsPerRoute || 2,
         })
       );
-      const threshold = Math.max(1, Number(this.config.minDonorsPerRoute) || 3);
-      // With an anonymity threshold, even status transitions must not reveal
-      // that one or two donors already published or granted access. Until at
-      // least one aggregate is visible, the public state is indistinguishable
-      // from an empty scenario. Detailed donor state remains internal health data.
-      let status = routes.length ? "ready" : "idle";
-      if (threshold === 1 && !contributions.length && sources.length) {
-        const statuses = sources.map(
-          (source) => this.sourceStatuses.get(source.donorKey) || "idle"
-        );
-        status = statePriority.find((candidate) => statuses.includes(candidate)) || "idle";
-      }
+      // With the aggregation threshold, even status transitions must not reveal
+      // that fewer than the configured number of distinct WebIDs already published or
+      // granted access. Until at least one aggregate is visible, the public state
+      // is indistinguishable from an empty scenario. Detailed donor state remains
+      // internal health data.
+      const status = routes.length ? "ready" : "idle";
       const state = emptyPublicState(status, now);
       if (status === "ready") {
         state.routes = routes;

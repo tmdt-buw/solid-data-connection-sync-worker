@@ -73,10 +73,14 @@ Enable it with:
 ```bash
 ENVIRONMENTAL_SCENARIO_ENABLED=true
 ENVIRONMENTAL_SCENARIO_REGISTRIES_JSON=[{"id":"test","label":"Test","url":"https://pod.example/registries/test/"}]
-ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE=3
+ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE=2
 ENVIRONMENTAL_SCENARIO_POLL_SECONDS=30
 ENVIRONMENTAL_SCENARIO_MAX_BYTES=2097152
 ENVIRONMENTAL_SCENARIO_REQUEST_TIMEOUT_MS=20000
+ENVIRONMENTAL_SCENARIO_MAX_REGISTRIES_PER_POLL=8
+ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_ENTRIES_PER_POLL=64
+ENVIRONMENTAL_SCENARIO_MAX_REGISTRY_MEMBERS_PER_POLL=32
+ENVIRONMENTAL_SCENARIO_DISCOVERY_TIMEOUT_MS=25000
 ```
 
 When `ENVIRONMENTAL_SCENARIO_REGISTRIES_JSON` is empty, the scheduler reuses
@@ -85,6 +89,14 @@ single-source `ENVIRONMENTAL_SCENARIO_OWNER_WEBID`,
 `ENVIRONMENTAL_SCENARIO_MARKER_URL`, and
 `ENVIRONMENTAL_SCENARIO_DATA_URL_PREFIX` settings remain a deployment-compatible
 legacy fallback.
+
+Environmental registry discovery is deliberately bounded per poll by registry,
+entry, member, and time limits. Reaching a limit makes that discovery result
+partial: previously known sources are retained rather than mistakenly removed.
+Only thresholded aggregate routes enter the public scenario response; registry
+URLs and member WebIDs are never included. These limits apply only to the
+Environmental Monitoring discovery path and do not change statistics registry
+processing.
 
 The marker is a small public JSON document:
 
@@ -141,11 +153,16 @@ GET /environmental/scenario?dataspaceId=test
 
 The schema-v2 response exposes `routes: null` unless its status is `ready`.
 Ready responses may contain an empty array when no route reaches the configured
-minimum number of distinct donors. Matching routes are grouped by a SHA-256 key
-over coordinates rounded to five decimals, with adjacent duplicates removed
-and direction plus segment order canonicalised. Walking pace and cycling speed
-are aggregated separately. Completion dates, Pod URLs, WebIDs, run IDs, request
-IDs, raw properties, and internal errors are never returned. Responses use
+minimum number of distinct WebIDs. Production configuration enforces at least
+two distinct WebIDs per route and applies the same threshold independently to
+walking and cycling details. Route-level contributor, activity, and distance
+aggregates include every contribution once the route threshold is met; a
+walking or cycling detail remains `null` until that activity type independently
+meets the threshold. Matching routes are grouped by a SHA-256 key over
+coordinates rounded to five decimals, with adjacent duplicates removed and
+direction plus segment order canonicalised. Walking pace and cycling speed are
+aggregated separately. Completion dates, Pod URLs, WebIDs, run IDs, request IDs,
+raw properties, and internal errors are never returned. Responses use
 `Cache-Control: no-store`. Raw activity data and sanitized output are not stored
 in SQLite; only request and access status are durable.
 

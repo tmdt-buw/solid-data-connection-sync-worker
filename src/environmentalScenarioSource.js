@@ -212,7 +212,7 @@ export function buildEnvironmentalAccessRequest({
   }
   lines.push(`  sdm:catalogDatasetUrl <${marker.catalogDatasetUrl}>;`);
   lines.push(`  sdm:catalogUrl <${marker.catalogDatasetUrl}>;`);
-  lines.push('  sdm:message "Contribute the completed routes and derived activity summaries to an anonymous public route aggregate.";');
+  lines.push('  sdm:message "Contribute the completed routes and derived activity summaries to an aggregated public route display without direct identifiers. A route becomes visible only after access to matching contributions from at least two different WebIDs has been approved. Walking or cycling statistics appear only when that activity type independently reaches the same threshold.";');
   lines.push("  .");
   return lines.join("\n");
 }

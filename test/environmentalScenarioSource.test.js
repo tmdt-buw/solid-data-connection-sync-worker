@@ -110,7 +110,12 @@ test("access request identifies Environmental Monitoring and requests read only"
   assert.match(turtle, /sdm:dataCategory "route-and-derived-activity-summary"/);
   assert.match(turtle, /sdm:outputVisibility "public"/);
   assert.match(turtle, /sdm:datasetTitle "Completed Solid Tours activities"/);
-  assert.match(turtle, /anonymous public route aggregate/);
+  assert.match(turtle, /aggregated public route display without direct identifiers/);
+  assert.match(
+    turtle,
+    /matching contributions from at least two different WebIDs/
+  );
+  assert.match(turtle, /activity type independently reaches the same threshold/);
   assert.match(turtle, /sdm:catalogDatasetUrl/);
   assert.equal((turtle.match(/sdm:dataspaceId/g) || []).length, 2);
   assert.match(turtle, /sdm:dataspaceId "test"/);

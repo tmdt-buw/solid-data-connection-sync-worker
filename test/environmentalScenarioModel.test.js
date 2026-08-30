@@ -215,7 +215,7 @@ test("scenario validation rejects invalid duration provenance and oversized inpu
   );
 });
 
-test("route aggregation is direction independent, donor distinct, and k-anonymous", () => {
+test("route aggregation is direction independent, donor distinct, and thresholded", () => {
   const forward = parseEnvironmentalScenarioBundle(
     JSON.stringify(walkingBundle()),
     { scenarioRunId: RUN_ID }
@@ -235,11 +235,7 @@ test("route aggregation is direction independent, donor distinct, and k-anonymou
   );
   assert.deepEqual(
     aggregateEnvironmentalContributions(
-      [
-        { contributorKey: "donor-a", activities: [forward, forward] },
-        { contributorKey: "donor-b", activities: [reversed] },
-      ],
-      { minDonorsPerRoute: 3 }
+      [{ contributorKey: "donor-a", activities: [forward, forward] }]
     ),
     []
   );
@@ -248,8 +244,7 @@ test("route aggregation is direction independent, donor distinct, and k-anonymou
     [
       { contributorKey: "donor-a", activities: [forward, forward] },
       { contributorKey: "donor-b", activities: [reversed] },
-    ],
-    { minDonorsPerRoute: 2 }
+    ]
   );
   assert.equal(routes.length, 1);
   assert.equal(routes[0].aggregate.contributorCount, 2);
@@ -289,18 +284,18 @@ test("walking pace and cycling speed stay separate inside one route aggregate", 
   ).activities[0];
   const [route] = aggregateEnvironmentalContributions(
     [
-      { contributorKey: "walk", activities: [walking] },
-      { contributorKey: "cycle", activities: [cycling] },
-    ],
-    { minDonorsPerRoute: 1 }
+      { contributorKey: "donor-a", activities: [walking, cycling] },
+      { contributorKey: "donor-b", activities: [walking, cycling] },
+    ]
   );
-  assert.equal(route.aggregate.walking.activityCount, 1);
+  assert.equal(route.aggregate.contributorCount, 2);
+  assert.equal(route.aggregate.walking.activityCount, 2);
   assert.equal(route.aggregate.walking.averagePace.unit, "min/km");
-  assert.equal(route.aggregate.cycling.activityCount, 1);
+  assert.equal(route.aggregate.cycling.activityCount, 2);
   assert.equal(route.aggregate.cycling.averageSpeed.unit, "km/h");
 });
 
-test("activity subgroups are suppressed unless they independently reach k", () => {
+test("route visibility spans activity types while subgroups keep independent thresholds", () => {
   const walking = parseEnvironmentalScenarioBundle(
     JSON.stringify(walkingBundle()),
     { scenarioRunId: RUN_ID }
@@ -323,32 +318,29 @@ test("activity subgroups are suppressed unless they independently reach k", () =
     { scenarioRunId: RUN_ID }
   ).activities[0];
 
-  assert.deepEqual(
-    aggregateEnvironmentalContributions(
-      [
-        { contributorKey: "walker", activities: [walking] },
-        { contributorKey: "cyclist-a", activities: [cycling] },
-        { contributorKey: "cyclist-b", activities: [cycling] },
-      ],
-      { minDonorsPerRoute: 3 }
-    ),
-    [],
-    "two cycling donors plus one walking donor must not reveal either subgroup"
+  const [mixedRoute] = aggregateEnvironmentalContributions(
+    [
+      { contributorKey: "hannah-webid", activities: [walking] },
+      { contributorKey: "user-b-webid", activities: [cycling] },
+    ]
   );
+  assert.equal(mixedRoute.aggregate.contributorCount, 2);
+  assert.equal(mixedRoute.aggregate.activityCount, 2);
+  assert.equal(mixedRoute.aggregate.walking, null);
+  assert.equal(mixedRoute.aggregate.cycling, null);
+  assert.equal(mixedRoute.aggregate.distanceKm, 2.3);
 
   const [visibleCycling] = aggregateEnvironmentalContributions(
     [
       { contributorKey: "walker", activities: [walking] },
       { contributorKey: "cyclist-a", activities: [cycling] },
       { contributorKey: "cyclist-b", activities: [cycling] },
-      { contributorKey: "cyclist-c", activities: [cycling] },
-    ],
-    { minDonorsPerRoute: 3 }
+    ]
   );
   assert.equal(visibleCycling.aggregate.contributorCount, 3);
   assert.equal(visibleCycling.aggregate.activityCount, 3);
   assert.equal(visibleCycling.aggregate.walking, null);
-  assert.equal(visibleCycling.aggregate.cycling.activityCount, 3);
+  assert.equal(visibleCycling.aggregate.cycling.activityCount, 2);
 });
 
 test("public route output is deterministic and bounded to 100 routes and 20,000 coordinates", () => {

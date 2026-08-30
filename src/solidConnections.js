@@ -20,6 +20,7 @@ import {
   setThing,
   setUrl,
 } from "@inrupt/solid-client";
+import { createHash } from "node:crypto";
 import { decryptManagerSecret } from "./secrets.js";
 import {
   isStatisticsUrlWithinBase,
@@ -783,7 +784,15 @@ const mapWithBoundedConcurrency = async (items, concurrency, action) => {
 export async function listRegistryMembers(
   containerUrl,
   fetch,
-  { onEntryError, concurrency = 1 } = {}
+  {
+    onEntryError,
+    onLimit,
+    concurrency = 1,
+    entryOffset = 0,
+    includePage = false,
+    maxEntries = Number.POSITIVE_INFINITY,
+    maxMembers = Number.POSITIVE_INFINITY,
+  } = {}
 ) {
   const safeContainer = normalizeSafeStatisticsContainerUrl(containerUrl);
   if (!safeContainer) throw new UnsafeStatisticsUrlError();
@@ -798,6 +807,26 @@ export async function listRegistryMembers(
       // Diagnostics must never change the backward-compatible member result.
     }
   };
+  const reportLimit = (code) => {
+    if (typeof onLimit !== "function") return;
+    try {
+      // Deliberately report only a stable code. Registry URLs, entry counts and
+      // member WebIDs must not escape through environmental health diagnostics.
+      onLimit({ code });
+    } catch {
+      // Diagnostics must never change the backward-compatible member result.
+    }
+  };
+  const normalizeLimit = (value) => {
+    if (value === Number.POSITIVE_INFINITY) return value;
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed >= 0
+      ? parsed
+      : Number.POSITIVE_INFINITY;
+  };
+  const entryLimit = normalizeLimit(maxEntries);
+  const memberLimit = normalizeLimit(maxMembers);
+  const normalizedEntryOffset = normalizeLimit(entryOffset);
   const isSafeDirectEntry = (value) => {
     let candidate;
     try {
@@ -845,39 +874,81 @@ export async function listRegistryMembers(
   const resourceUrls = [...containedResources].filter(
     (resourceUrl) => !resourceUrl.endsWith("/")
   );
+  // Paged callers need a deterministic order that is independent of RDF parse
+  // order. The legacy array-only API retains its established insertion order.
+  const orderedResourceUrls = includePage
+    ? [...resourceUrls].sort()
+    : resourceUrls;
+  const safeEntryOffset = Number.isFinite(normalizedEntryOffset)
+    ? Math.min(normalizedEntryOffset, orderedResourceUrls.length)
+    : 0;
+  const pageEntryLimit =
+    includePage && Number.isFinite(memberLimit)
+      ? Math.min(entryLimit, memberLimit)
+      : entryLimit;
+  const boundedResourceUrls = Number.isFinite(pageEntryLimit)
+    ? orderedResourceUrls.slice(safeEntryOffset, safeEntryOffset + pageEntryLimit)
+    : orderedResourceUrls.slice(safeEntryOffset);
+  if (safeEntryOffset + boundedResourceUrls.length < orderedResourceUrls.length) {
+    reportLimit("registry-entry-limit-exceeded");
+  }
   const discoveredMembers = await mapWithBoundedConcurrency(
-    resourceUrls,
+    boundedResourceUrls,
     concurrency,
     async (resourceUrl) => {
-    if (!isSafeDirectEntry(resourceUrl)) {
-      reportEntryError("registry-entry-unsafe-reference");
-      return "";
-    }
-    try {
-      const memberDataset = await getSolidDataset(resourceUrl, { fetch });
-      const memberThing =
-        getThing(memberDataset, `${resourceUrl}#it`) || getThingAll(memberDataset)[0];
-      const memberWebId = memberThing
-        ? getUrl(memberThing, "http://xmlns.com/foaf/0.1/member")
-        : "";
-      const canonicalMemberWebId = memberWebId
-        ? canonicalizeRegistryMemberWebId(memberWebId)
-        : "";
-      if (!canonicalMemberWebId && memberWebId) {
-        reportEntryError("registry-entry-unsafe-member");
-      } else {
-        if (!canonicalMemberWebId) {
+      if (!isSafeDirectEntry(resourceUrl)) {
+        reportEntryError("registry-entry-unsafe-reference");
+        return "";
+      }
+      try {
+        const memberDataset = await getSolidDataset(resourceUrl, { fetch });
+        const memberThing =
+          getThing(memberDataset, `${resourceUrl}#it`) ||
+          getThingAll(memberDataset)[0];
+        const memberWebId = memberThing
+          ? getUrl(memberThing, "http://xmlns.com/foaf/0.1/member")
+          : "";
+        const canonicalMemberWebId = memberWebId
+          ? canonicalizeRegistryMemberWebId(memberWebId)
+          : "";
+        if (!canonicalMemberWebId && memberWebId) {
+          reportEntryError("registry-entry-unsafe-member");
+        } else if (!canonicalMemberWebId) {
           reportEntryError("registry-entry-missing-member");
         }
+        return canonicalMemberWebId;
+      } catch {
+        // A malformed registry entry must not make the whole registry unavailable.
+        reportEntryError("registry-entry-unreadable");
+        return "";
       }
-      return canonicalMemberWebId;
-    } catch {
-      // A malformed registry entry must not make the whole registry unavailable.
-      reportEntryError("registry-entry-unreadable");
-      return "";
-    }
     }
   );
-  discoveredMembers.filter(Boolean).forEach((member) => members.add(member));
-  return Array.from(members);
+  let memberLimitReported = false;
+  for (const member of discoveredMembers.filter(Boolean)) {
+    if (members.has(member)) continue;
+    if (members.size >= memberLimit) {
+      if (!memberLimitReported) {
+        reportLimit("registry-member-limit-exceeded");
+        memberLimitReported = true;
+      }
+      continue;
+    }
+    members.add(member);
+  }
+  const memberList = Array.from(members);
+  if (!includePage) return memberList;
+  const nextEntryOffset = safeEntryOffset + boundedResourceUrls.length;
+  return {
+    members: memberList,
+    entryOffset: safeEntryOffset,
+    nextEntryOffset,
+    complete: nextEntryOffset >= orderedResourceUrls.length,
+    entryCount: orderedResourceUrls.length,
+    // Only an opaque revision crosses the helper boundary; registry entry URLs
+    // never appear in scheduler diagnostics or public health.
+    revision: createHash("sha256")
+      .update(orderedResourceUrls.join("\n"))
+      .digest("hex"),
+  };
 }

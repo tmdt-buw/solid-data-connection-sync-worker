@@ -53,6 +53,12 @@ export class WorkerDatabase {
       )
       .get();
     const createV2 = () => this.db.exec(`
+      -- An intermediate multi-donor schema kept the original global partial
+      -- index on active. IF NOT EXISTS below cannot replace it, so every donor
+      -- after the first failed with UNIQUE(environmental_scenario_runs.active).
+      -- Dropping it is safe and idempotent; the per-donor index is recreated
+      -- immediately in the same migration.
+      DROP INDEX IF EXISTS environmental_scenario_one_active;
       CREATE TABLE IF NOT EXISTS environmental_scenario_runs (
         run_key TEXT PRIMARY KEY,
         donor_key TEXT NOT NULL,
@@ -324,21 +330,6 @@ export class WorkerDatabase {
         };
       }
 
-      // A UUID migrated from the original single-donor implementation must not
-      // be requested again merely because registry discovery now assigns the
-      // same marker to a hashed donor key. UUID-v4 run ids are globally unique,
-      // so treating this as a replay is the safest compatible behaviour.
-      if (donorKey !== "legacy") {
-        const legacy = this.db
-          .prepare(
-            "SELECT * FROM environmental_scenario_runs WHERE donor_key = 'legacy' AND scenario_run_id = ?"
-          )
-          .get(input.scenarioRunId);
-        if (legacy) {
-          return { outcome: "replay", run: this.mapEnvironmentalRun(legacy) };
-        }
-      }
-
       const existing = this.db
         .prepare(
           "SELECT * FROM environmental_scenario_runs WHERE donor_key = ? AND scenario_run_id = ?"
@@ -346,6 +337,67 @@ export class WorkerDatabase {
         .get(donorKey, input.scenarioRunId);
       if (existing) {
         return { outcome: "replay", run: this.mapEnvironmentalRun(existing) };
+      }
+
+      // A UUID migrated from the original single-donor implementation must not
+      // be requested again merely because registry discovery now assigns the
+      // same marker to a hashed donor key. The one safe exception is the active,
+      // already granted legacy run for the explicitly configured former owner.
+      // Rekeying only donor_key keeps the original request, access/fingerprint
+      // state, run_key, and frozen legacy membership intact.
+      if (donorKey !== "legacy") {
+        const legacy = this.db
+          .prepare(
+            "SELECT * FROM environmental_scenario_runs WHERE donor_key = 'legacy' AND scenario_run_id = ?"
+          )
+          .get(input.scenarioRunId);
+        if (legacy) {
+          const markerMatches =
+            legacy.dataset_identifier === input.datasetIdentifier &&
+            legacy.catalog_dataset_url === (input.catalogDatasetUrl || "") &&
+            legacy.distribution_url === input.distributionUrl &&
+            legacy.published_at === input.publishedAt;
+          if (
+            input.allowLegacyRekey === true &&
+            !current &&
+            legacy.active === 1 &&
+            legacy.request_state === "sent" &&
+            legacy.access_state === "ready" &&
+            markerMatches
+          ) {
+            const rekeyed = this.db
+              .prepare(`
+                UPDATE environmental_scenario_runs
+                SET donor_key = ?
+                WHERE run_key = ?
+                  AND donor_key = 'legacy'
+                  AND active = 1
+                  AND request_state = 'sent'
+                  AND access_state = 'ready'
+                  AND scenario_run_id = ?
+                  AND dataset_identifier = ?
+                  AND catalog_dataset_url = ?
+                  AND distribution_url = ?
+                  AND published_at = ?
+              `)
+              .run(
+                donorKey,
+                legacy.run_key,
+                input.scenarioRunId,
+                input.datasetIdentifier,
+                input.catalogDatasetUrl || "",
+                input.distributionUrl,
+                input.publishedAt
+              );
+            if (rekeyed.changes === 1) {
+              return {
+                outcome: "rehydrated",
+                run: this.getEnvironmentalRun(input.scenarioRunId, donorKey),
+              };
+            }
+          }
+          return { outcome: "replay", run: this.mapEnvironmentalRun(legacy) };
+        }
       }
 
       const now = new Date().toISOString();
