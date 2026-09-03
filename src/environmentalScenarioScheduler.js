@@ -364,6 +364,17 @@ export class EnvironmentalScenarioScheduler {
     );
   }
 
+  hasPublicDataspaceId(dataspaceId) {
+    const requested = String(dataspaceId || "").trim();
+    if (!requested || !isValidStatisticsEventSourceId(requested)) return false;
+    if (this.hasRegistryDiscovery()) {
+      return this.config.registries.some(
+        (registry) => String(registry?.id || "").trim() === requested
+      );
+    }
+    return requested === "legacy";
+  }
+
   getHealth() {
     return {
       enabled: Boolean(this.config?.enabled),
@@ -519,7 +530,8 @@ export class EnvironmentalScenarioScheduler {
     // per-registry/profile error isolation swallowed an expired-token response,
     // so runWithServiceFetch could not refresh the session and donors could be
     // skipped indefinitely. Keep authenticated fetches for the restricted
-    // donation and Inbox operations, but discover public identities anonymously.
+    // donation and Inbox operations, but discover public identities through
+    // unauthenticated requests to public registry and WebID resources.
     const timedFetch = (input, options = {}) => {
       const remainingMs = discoveryDeadline - Date.now();
       if (remainingMs <= 0) {
@@ -1009,14 +1021,13 @@ export class EnvironmentalScenarioScheduler {
       );
       const routes = limitPublicEnvironmentalRoutes(
         aggregateEnvironmentalContributions(contributions, {
-          minDonorsPerRoute: this.config.minDonorsPerRoute || 2,
+          minDonorsPerRoute: this.config.minDonorsPerRoute || 1,
         })
       );
-      // With the aggregation threshold, even status transitions must not reveal
-      // that fewer than the configured number of distinct WebIDs already published or
-      // granted access. Until at least one aggregate is visible, the public state
-      // is indistinguishable from an empty scenario. Detailed donor state remains
-      // internal health data.
+      // A partition becomes ready as soon as its configured contributor minimum
+      // is met. With the default minimum of one, this reveals that at least one
+      // approved contribution exists in that Dataspace partition. Direct donor
+      // identity, Pod locations, request state, and access errors stay internal.
       const status = routes.length ? "ready" : "idle";
       const state = emptyPublicState(status, now);
       if (status === "ready") {
@@ -1086,6 +1097,7 @@ export class EnvironmentalScenarioScheduler {
       ),
       createdAt: attemptedAt,
       dataspaceIds: frozenRun.dataspaceIds,
+      minDonorsPerRoute: this.config.minDonorsPerRoute || 1,
     });
     try {
       const response = await this.authManager.runWithServiceFetch(

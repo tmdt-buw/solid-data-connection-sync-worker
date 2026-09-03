@@ -8,6 +8,7 @@ import {
   publicStatisticsHealth,
 } from "./statisticsScheduler.js";
 import { EnvironmentalScenarioScheduler } from "./environmentalScenarioScheduler.js";
+import { environmentalScenarioResponse } from "./environmentalScenarioApi.js";
 
 const store = new WorkerDatabase();
 const authManager = new SolidAuthManager();
@@ -53,11 +54,11 @@ app.get("/environmental/scenario", (req, res) => {
     Pragma: "no-cache",
     "X-Content-Type-Options": "nosniff",
   });
-  res.json(
-    environmentalScenarioScheduler.getPublicState(
-      String(req.query.dataspaceId || "").trim()
-    )
+  const response = environmentalScenarioResponse(
+    environmentalScenarioScheduler,
+    req.query.dataspaceId
   );
+  res.status(response.status).json(response.body);
 });
 
 app.get("/statistics/health", (_req, res) => {

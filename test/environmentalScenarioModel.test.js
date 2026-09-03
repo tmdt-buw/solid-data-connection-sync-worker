@@ -215,7 +215,7 @@ test("scenario validation rejects invalid duration provenance and oversized inpu
   );
 });
 
-test("route aggregation is direction independent, donor distinct, and thresholded", () => {
+test("one distinct donor publishes a direction-independent sanitized route", () => {
   const forward = parseEnvironmentalScenarioBundle(
     JSON.stringify(walkingBundle()),
     { scenarioRunId: RUN_ID }
@@ -233,11 +233,20 @@ test("route aggregation is direction independent, donor distinct, and thresholde
     canonicalizeEnvironmentalTrack(forward.track).routeKey,
     canonicalizeEnvironmentalTrack(reversed.track).routeKey
   );
+  const singleDonorRoutes = aggregateEnvironmentalContributions(
+    [{ contributorKey: "donor-a", activities: [forward, forward] }]
+  );
+  assert.equal(singleDonorRoutes.length, 1);
+  assert.equal(singleDonorRoutes[0].aggregate.contributorCount, 1);
+  assert.equal(singleDonorRoutes[0].aggregate.activityCount, 2);
+  assert.equal(singleDonorRoutes[0].aggregate.walking.activityCount, 2);
   assert.deepEqual(
     aggregateEnvironmentalContributions(
-      [{ contributorKey: "donor-a", activities: [forward, forward] }]
+      [{ contributorKey: "donor-a", activities: [forward, forward] }],
+      { minDonorsPerRoute: 2 }
     ),
-    []
+    [],
+    "deployments may still opt into a higher contributor minimum"
   );
 
   const routes = aggregateEnvironmentalContributions(
@@ -261,7 +270,7 @@ test("route aggregation is direction independent, donor distinct, and thresholde
   assert.equal(serialized.includes("pod.example"), false);
 });
 
-test("walking pace and cycling speed stay separate inside one route aggregate", () => {
+test("one donor exposes walking pace and cycling speed separately", () => {
   const walking = parseEnvironmentalScenarioBundle(
     JSON.stringify(walkingBundle()),
     { scenarioRunId: RUN_ID }
@@ -283,19 +292,16 @@ test("walking pace and cycling speed stay separate inside one route aggregate", 
     { scenarioRunId: RUN_ID }
   ).activities[0];
   const [route] = aggregateEnvironmentalContributions(
-    [
-      { contributorKey: "donor-a", activities: [walking, cycling] },
-      { contributorKey: "donor-b", activities: [walking, cycling] },
-    ]
+    [{ contributorKey: "donor-a", activities: [walking, cycling] }]
   );
-  assert.equal(route.aggregate.contributorCount, 2);
-  assert.equal(route.aggregate.walking.activityCount, 2);
+  assert.equal(route.aggregate.contributorCount, 1);
+  assert.equal(route.aggregate.walking.activityCount, 1);
   assert.equal(route.aggregate.walking.averagePace.unit, "min/km");
-  assert.equal(route.aggregate.cycling.activityCount, 2);
+  assert.equal(route.aggregate.cycling.activityCount, 1);
   assert.equal(route.aggregate.cycling.averageSpeed.unit, "km/h");
 });
 
-test("route visibility spans activity types while subgroups keep independent thresholds", () => {
+test("higher configured minima still apply independently by activity type", () => {
   const walking = parseEnvironmentalScenarioBundle(
     JSON.stringify(walkingBundle()),
     { scenarioRunId: RUN_ID }
@@ -322,7 +328,8 @@ test("route visibility spans activity types while subgroups keep independent thr
     [
       { contributorKey: "hannah-webid", activities: [walking] },
       { contributorKey: "user-b-webid", activities: [cycling] },
-    ]
+    ],
+    { minDonorsPerRoute: 2 }
   );
   assert.equal(mixedRoute.aggregate.contributorCount, 2);
   assert.equal(mixedRoute.aggregate.activityCount, 2);
@@ -335,7 +342,8 @@ test("route visibility spans activity types while subgroups keep independent thr
       { contributorKey: "walker", activities: [walking] },
       { contributorKey: "cyclist-a", activities: [cycling] },
       { contributorKey: "cyclist-b", activities: [cycling] },
-    ]
+    ],
+    { minDonorsPerRoute: 2 }
   );
   assert.equal(visibleCycling.aggregate.contributorCount, 3);
   assert.equal(visibleCycling.aggregate.activityCount, 3);

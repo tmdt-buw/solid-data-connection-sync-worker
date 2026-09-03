@@ -110,16 +110,31 @@ test("access request identifies Environmental Monitoring and requests read only"
   assert.match(turtle, /sdm:dataCategory "route-and-derived-activity-summary"/);
   assert.match(turtle, /sdm:outputVisibility "public"/);
   assert.match(turtle, /sdm:datasetTitle "Completed Solid Tours activities"/);
-  assert.match(turtle, /aggregated public route display without direct identifiers/);
-  assert.match(
-    turtle,
-    /matching contributions from at least two different WebIDs/
-  );
-  assert.match(turtle, /activity type independently reaches the same threshold/);
+  assert.match(turtle, /can become publicly visible after one WebID approves access/);
+  assert.match(turtle, /Direct identifiers are omitted/);
+  assert.match(turtle, /may describe a single person's contribution/);
   assert.match(turtle, /sdm:catalogDatasetUrl/);
   assert.equal((turtle.match(/sdm:dataspaceId/g) || []).length, 2);
   assert.match(turtle, /sdm:dataspaceId "test"/);
   assert.match(turtle, /sdm:dataspaceId "test2"/);
   assert.equal(/acl:(?:Write|Append|Control)/.test(turtle), false);
   assert.equal(turtle.includes("requesterEmail"), false);
+});
+
+test("access request copy reflects a configured higher contributor minimum", () => {
+  const parsedMarker = parseEnvironmentalMarker(JSON.stringify(marker), {
+    dataUrlPrefix: PREFIX,
+  });
+  const turtle = buildEnvironmentalAccessRequest({
+    marker: parsedMarker,
+    requestId: "00000000-0000-4000-8000-000000000003",
+    workerWebId: "https://pod.example/worker/profile/card#me",
+    createdAt: "2026-08-20T12:01:00.000Z",
+    dataspaceIds: ["test"],
+    minDonorsPerRoute: 2,
+  });
+
+  assert.match(turtle, /at least 2 different WebIDs/);
+  assert.match(turtle, /same minimum/);
+  assert.match(turtle, /Direct identifiers are omitted/);
 });

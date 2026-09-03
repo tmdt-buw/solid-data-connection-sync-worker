@@ -6,7 +6,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { WorkerDatabase } from "../src/db.js";
 import { EnvironmentalScenarioScheduler } from "../src/environmentalScenarioScheduler.js";
-import { haversineMeters } from "../src/environmentalScenarioModel.js";
+import {
+  haversineMeters,
+  parseEnvironmentalScenarioBundle,
+} from "../src/environmentalScenarioModel.js";
 
 const RUN_ID = "123e4567-e89b-42d3-a456-426614174000";
 const RESET_ID = "123e4567-e89b-42d3-a456-426614174001";
@@ -146,7 +149,7 @@ const legacyScenarioConfig = (overrides = {}) => ({
   dataUrlPrefix: DATA_PREFIX,
   maxBytes: 2_097_152,
   requestTimeoutMs: 1000,
-  minDonorsPerRoute: 2,
+  minDonorsPerRoute: 1,
   ...overrides,
 });
 
@@ -303,7 +306,16 @@ test("configured former owner rehydrates the legacy grant only into combined sta
     scheduler.rebuildPublicStates();
 
     assert.equal(scheduler.getPublicState().status, "ready");
-    assert.equal(scheduler.getPublicState("test").status, "idle");
+    assert.equal(
+      scheduler.getPublicState().routes[0].aggregate.contributorCount,
+      2
+    );
+    assert.equal(scheduler.getPublicState("test").status, "ready");
+    assert.equal(
+      scheduler.getPublicState("test").routes[0].aggregate.contributorCount,
+      1,
+      "the legacy contribution must not enter the discovered test partition"
+    );
     assert.equal(scheduler.publicStates.has("legacy"), false);
   } finally {
     store.db.close();
@@ -780,7 +792,70 @@ test("registry discovery deadline remains active after response headers arrive",
   assert.equal(Date.now() - startedAt < 500, true);
 });
 
-test("scheduler shows Hannah walking plus user B cycling as one route-level aggregate", async () => {
+test("one-donor public states remain isolated between configured Dataspaces", () => {
+  const runA = "123e4567-e89b-42d3-a456-426614174020";
+  const runB = "123e4567-e89b-42d3-a456-426614174021";
+  const walking = parseEnvironmentalScenarioBundle(
+    singleActivityBundle(runA, "walking"),
+    { scenarioRunId: runA }
+  ).activities;
+  const cycling = parseEnvironmentalScenarioBundle(
+    singleActivityBundle(runB, "cycling"),
+    { scenarioRunId: runB }
+  ).activities;
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store: {},
+    authManager: {},
+    scenarioConfig: {
+      enabled: true,
+      registries: [
+        { id: "test", url: "https://registry.example/test/" },
+        { id: "test2", url: "https://registry.example/test2/" },
+      ],
+      minDonorsPerRoute: 1,
+    },
+    workerIdentity: {},
+    now: () => new Date("2026-08-20T12:00:00.000Z"),
+  });
+  scheduler.sources = new Map([
+    ["donor-a", { donorKey: "donor-a", dataspaceIds: ["test"] }],
+    ["donor-b", { donorKey: "donor-b", dataspaceIds: ["test2"] }],
+  ]);
+  scheduler.contributions = new Map([
+    [
+      "donor-a",
+      { contributorKey: "donor-a", dataspaceIds: ["test"], activities: walking },
+    ],
+    [
+      "donor-b",
+      {
+        contributorKey: "donor-b",
+        dataspaceIds: ["test2"],
+        activities: cycling,
+      },
+    ],
+  ]);
+
+  scheduler.rebuildPublicStates();
+
+  const testState = scheduler.getPublicState("test");
+  const test2State = scheduler.getPublicState("test2");
+  assert.equal(testState.status, "ready");
+  assert.equal(test2State.status, "ready");
+  assert.equal(testState.routes.length, 1);
+  assert.equal(test2State.routes.length, 1);
+  assert.equal(testState.routes[0].aggregate.contributorCount, 1);
+  assert.equal(test2State.routes[0].aggregate.contributorCount, 1);
+  assert.equal(testState.routes[0].aggregate.walking.activityCount, 1);
+  assert.equal(testState.routes[0].aggregate.cycling, null);
+  assert.equal(test2State.routes[0].aggregate.walking, null);
+  assert.equal(test2State.routes[0].aggregate.cycling.activityCount, 1);
+  assert.equal(scheduler.hasPublicDataspaceId("test"), true);
+  assert.equal(scheduler.hasPublicDataspaceId("test2"), true);
+  assert.equal(scheduler.hasPublicDataspaceId("stadt-wuppertal"), false);
+});
+
+test("scheduler publishes each Dataspace route and activity statistics from one donor", async () => {
   const directory = mkdtempSync(join(tmpdir(), "environmental-multi-scheduler-"));
   const store = new WorkerDatabase(join(directory, "worker.sqlite"));
   const runA = "123e4567-e89b-42d3-a456-426614174030";
@@ -880,7 +955,7 @@ test("scheduler shows Hannah walking plus user B cycling as one route-level aggr
       enabled: true,
       pollSeconds: 30,
       registries: [{ id: "test", url: "https://registry.example/members/" }],
-      minDonorsPerRoute: 2,
+      minDonorsPerRoute: 1,
       maxBytes: 2_097_152,
       requestTimeoutMs: 1000,
     },
@@ -900,21 +975,31 @@ test("scheduler shows Hannah walking plus user B cycling as one route-level aggr
   try {
     await scheduler.run();
     assert.equal(posts, 2);
-    const belowThreshold = scheduler.getPublicState("test");
-    assert.equal(belowThreshold.status, "idle");
-    assert.equal(belowThreshold.routes, null);
+    const waitingForGrant = scheduler.getPublicState("test");
+    assert.equal(waitingForGrant.status, "idle");
+    assert.equal(waitingForGrant.routes, null);
     grants.set("donor-a", true);
+    await scheduler.run();
+    const oneDonor = scheduler.getPublicState("test");
+    assert.equal(oneDonor.status, "ready");
+    assert.equal(oneDonor.routes.length, 1);
+    assert.equal(oneDonor.routes[0].aggregate.contributorCount, 1);
+    assert.equal(oneDonor.routes[0].aggregate.activityCount, 1);
+    assert.equal(oneDonor.routes[0].aggregate.distanceKm, 2.3);
+    assert.equal(oneDonor.routes[0].aggregate.walking.activityCount, 1);
+    assert.equal(oneDonor.routes[0].aggregate.cycling, null);
+
     grants.set("donor-b", true);
     await scheduler.run();
-    const ready = scheduler.getPublicState("test");
-    assert.equal(ready.status, "ready");
-    assert.equal(ready.routes.length, 1);
-    assert.equal(ready.routes[0].aggregate.contributorCount, 2);
-    assert.equal(ready.routes[0].aggregate.activityCount, 2);
-    assert.equal(ready.routes[0].aggregate.distanceKm, 2.3);
-    assert.equal(ready.routes[0].aggregate.walking, null);
-    assert.equal(ready.routes[0].aggregate.cycling, null);
-    const serialized = JSON.stringify(ready);
+    const twoDonors = scheduler.getPublicState("test");
+    assert.equal(twoDonors.status, "ready");
+    assert.equal(twoDonors.routes.length, 1);
+    assert.equal(twoDonors.routes[0].aggregate.contributorCount, 2);
+    assert.equal(twoDonors.routes[0].aggregate.activityCount, 2);
+    assert.equal(twoDonors.routes[0].aggregate.distanceKm, 2.3);
+    assert.equal(twoDonors.routes[0].aggregate.walking.activityCount, 1);
+    assert.equal(twoDonors.routes[0].aggregate.cycling.activityCount, 1);
+    const serialized = JSON.stringify(twoDonors);
     for (const secret of ["hannah", "user-b", "donor-a", "donor-b", runA, runB, "pod.example"]) {
       assert.equal(serialized.includes(secret), false, secret);
     }
@@ -926,8 +1011,11 @@ test("scheduler shows Hannah walking plus user B cycling as one route-level aggr
     grants.set("donor-a", false);
     await scheduler.run();
     const afterRevoke = scheduler.getPublicState("test");
-    assert.equal(afterRevoke.status, "idle");
-    assert.equal(afterRevoke.routes, null);
+    assert.equal(afterRevoke.status, "ready");
+    assert.equal(afterRevoke.routes.length, 1);
+    assert.equal(afterRevoke.routes[0].aggregate.contributorCount, 1);
+    assert.equal(afterRevoke.routes[0].aggregate.walking, null);
+    assert.equal(afterRevoke.routes[0].aggregate.cycling.activityCount, 1);
     assert.equal(store.getActiveEnvironmentalRun("donor-a").accessState, "revoked");
     assert.equal(store.getActiveEnvironmentalRun("donor-b").accessState, "ready");
     assert.equal(posts, 2, "a donor/run receives at most one request");
@@ -937,7 +1025,7 @@ test("scheduler shows Hannah walking plus user B cycling as one route-level aggr
   }
 });
 
-test("single-donor scheduler stays private while caching grant, revoke, and reset state", async () => {
+test("single-donor scheduler publishes sanitized results and handles grant, revoke, and reset", async () => {
   const directory = mkdtempSync(join(tmpdir(), "environmental-scheduler-"));
   const store = new WorkerDatabase(join(directory, "worker.sqlite"));
   let marker = publishedMarker();
@@ -1026,7 +1114,7 @@ test("single-donor scheduler stays private while caching grant, revoke, and rese
       dataUrlPrefix: DATA_PREFIX,
       maxBytes: 2_097_152,
       requestTimeoutMs: 1000,
-      minDonorsPerRoute: 2,
+      minDonorsPerRoute: 1,
     },
     workerIdentity: {
       webId: "https://pod.example/worker/profile/card#me",
@@ -1050,14 +1138,33 @@ test("single-donor scheduler stays private while caching grant, revoke, and rese
 
     granted = true;
     await scheduler.run();
-    assert.equal(scheduler.getPublicState().status, "idle");
-    assert.equal(scheduler.getPublicState().routes, null);
+    const oneDonorState = scheduler.getPublicState();
+    assert.equal(oneDonorState.status, "ready");
+    assert.equal(oneDonorState.routes.length, 2);
+    assert.equal(
+      oneDonorState.routes.every(
+        ({ aggregate }) => aggregate.contributorCount === 1
+      ),
+      true
+    );
+    assert.equal(
+      oneDonorState.routes.some(
+        ({ aggregate }) => aggregate.walking?.activityCount === 1
+      ),
+      true
+    );
+    assert.equal(
+      oneDonorState.routes.some(
+        ({ aggregate }) => aggregate.cycling?.activityCount === 1
+      ),
+      true
+    );
     assert.equal(scheduler.contributions.size, 1);
     assert.equal(store.getActiveEnvironmentalRun().accessState, "ready");
     assert.equal(fullActivityGets, 1);
 
     await scheduler.run();
-    assert.equal(scheduler.getPublicState().status, "idle");
+    assert.equal(scheduler.getPublicState().status, "ready");
     assert.equal(conditionalActivityGets, 1);
 
     const restartedScheduler = new EnvironmentalScenarioScheduler({
@@ -1070,7 +1177,8 @@ test("single-donor scheduler stays private while caching grant, revoke, and rese
       publicFetch,
     });
     await restartedScheduler.run();
-    assert.equal(restartedScheduler.getPublicState().status, "idle");
+    assert.equal(restartedScheduler.getPublicState().status, "ready");
+    assert.equal(restartedScheduler.getPublicState().routes.length, 2);
     assert.equal(restartedScheduler.contributions.size, 1);
     assert.equal(fullActivityGets, 2, "restart must rehydrate without a 304");
 
@@ -1103,7 +1211,7 @@ test("single-donor scheduler stays private while caching grant, revoke, and rese
   }
 });
 
-test("scheduler refuses a scenario resource that is anonymously readable", async () => {
+test("scheduler refuses a scenario resource that is publicly readable without authentication", async () => {
   const directory = mkdtempSync(join(tmpdir(), "environmental-public-"));
   const store = new WorkerDatabase(join(directory, "worker.sqlite"));
   let serviceCalls = 0;
@@ -1123,7 +1231,7 @@ test("scheduler refuses a scenario resource that is anonymously readable", async
       dataUrlPrefix: DATA_PREFIX,
       maxBytes: 2_097_152,
       requestTimeoutMs: 1000,
-      minDonorsPerRoute: 2,
+      minDonorsPerRoute: 1,
     },
     workerIdentity: {
       webId: "https://pod.example/worker/profile/card#me",

@@ -257,8 +257,8 @@ export const config = {
     registries: environmentalRegistries,
     minDonorsPerRoute: integerEnv(
       "ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE",
-      2,
-      { min: 2 }
+      1,
+      { min: 1 }
     ),
     maxBytes: integerEnv("ENVIRONMENTAL_SCENARIO_MAX_BYTES", 2_097_152, {
       min: 1024,

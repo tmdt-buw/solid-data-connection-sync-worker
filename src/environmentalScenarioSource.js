@@ -176,7 +176,12 @@ export function buildEnvironmentalAccessRequest({
   workerWebId,
   createdAt,
   dataspaceIds = [],
+  minDonorsPerRoute = 1,
 }) {
+  const contributorMinimum = Math.max(
+    1,
+    Math.floor(Number(minDonorsPerRoute) || 1)
+  );
   const lines = [
     `@prefix sdm: <${SDM_NS}>.`,
     "@prefix dct: <http://purl.org/dc/terms/>.",
@@ -212,7 +217,12 @@ export function buildEnvironmentalAccessRequest({
   }
   lines.push(`  sdm:catalogDatasetUrl <${marker.catalogDatasetUrl}>;`);
   lines.push(`  sdm:catalogUrl <${marker.catalogDatasetUrl}>;`);
-  lines.push('  sdm:message "Contribute the completed routes and derived activity summaries to an aggregated public route display without direct identifiers. A route becomes visible only after access to matching contributions from at least two different WebIDs has been approved. Walking or cycling statistics appear only when that activity type independently reaches the same threshold.";');
+  const visibilityMessage = contributorMinimum === 1
+    ? "A route and its walking or cycling statistics can become publicly visible after one WebID approves access. Direct identifiers are omitted, but the route geometry and derived statistics may describe a single person's contribution."
+    : `A route becomes publicly visible after matching contributions from at least ${contributorMinimum} different WebIDs have been approved. Walking or cycling statistics appear when that activity type independently reaches the same minimum. Direct identifiers are omitted from the public response.`;
+  lines.push(
+    `  sdm:message "Contribute completed routes and derived activity summaries to a public route display. ${escapeTurtleLiteral(visibilityMessage)}";`
+  );
   lines.push("  .");
   return lines.join("\n");
 }

@@ -301,8 +301,10 @@ const compareSerialized = (left, right) => {
 };
 
 /**
- * Produces a stable, privacy-sanitised route representation for grouping.
- * Direction and MultiLineString segment order do not influence the result.
+ * Produces a stable route representation for grouping without copying direct
+ * identifiers. Route geometry can still be identifying, especially when only
+ * one contributor is represented. Direction and MultiLineString segment order
+ * do not influence the result.
  */
 export function canonicalizeEnvironmentalTrack(track) {
   if (
@@ -348,7 +350,7 @@ const average = (total, count, digits = 1) =>
  */
 export function aggregateEnvironmentalContributions(
   contributions,
-  { minDonorsPerRoute = 2 } = {}
+  { minDonorsPerRoute = 1 } = {}
 ) {
   const groups = new Map();
   for (const contribution of contributions || []) {
@@ -408,7 +410,7 @@ export function aggregateEnvironmentalContributions(
     }
   }
 
-  const threshold = Math.max(2, Number(minDonorsPerRoute) || 2);
+  const threshold = Math.max(1, Number(minDonorsPerRoute) || 1);
   return [...groups.values()]
     .filter((group) => group.contributorKeys.size >= threshold)
     .sort((left, right) => left.routeKey.localeCompare(right.routeKey))

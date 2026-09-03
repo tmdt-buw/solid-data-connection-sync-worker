@@ -73,7 +73,7 @@ Enable it with:
 ```bash
 ENVIRONMENTAL_SCENARIO_ENABLED=true
 ENVIRONMENTAL_SCENARIO_REGISTRIES_JSON=[{"id":"test","label":"Test","url":"https://pod.example/registries/test/"}]
-ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE=2
+ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE=1
 ENVIRONMENTAL_SCENARIO_POLL_SECONDS=30
 ENVIRONMENTAL_SCENARIO_MAX_BYTES=2097152
 ENVIRONMENTAL_SCENARIO_REQUEST_TIMEOUT_MS=20000
@@ -93,10 +93,14 @@ legacy fallback.
 Environmental registry discovery is deliberately bounded per poll by registry,
 entry, member, and time limits. Reaching a limit makes that discovery result
 partial: previously known sources are retained rather than mistakenly removed.
-Only thresholded aggregate routes enter the public scenario response; registry
-URLs and member WebIDs are never included. These limits apply only to the
-Environmental Monitoring discovery path and do not change statistics registry
-processing.
+Only routes meeting the configured contributor minimum enter the public
+scenario response. The default minimum is one, so route geometry and derived
+activity statistics can represent a single person's contribution. Registry
+URLs, member WebIDs, and other direct identifiers are never included, but this
+does not make route geometry anonymous or non-identifying. Each route is exposed
+only in the Dataspace partitions recorded when access was requested. The
+discovery limits apply only to the Environmental Monitoring path and do not
+change statistics registry processing.
 
 The marker is a small public JSON document:
 
@@ -115,9 +119,10 @@ The marker is a small public JSON document:
 
 `status: "reset"`, a new run ID, or a missing marker archives the previous
 local state and immediately removes its public in-memory result. Reusing an
-archived run ID is rejected. The activity resource must remain anonymous-inaccessible
-and normally contains a schema-3.0 GeoJSON `FeatureCollection`. Its top-level
-`properties` are `source: "solid-tours"`, the matching `scenarioRunId`,
+archived run ID is rejected. The activity resource must not be publicly readable
+without authentication; the worker rejects it when an unauthenticated GET
+succeeds. It normally contains a schema-3.0 GeoJSON `FeatureCollection`. Its
+top-level `properties` are `source: "solid-tours"`, the matching `scenarioRunId`,
 `donationScope: "all-completed-activities"`, and an `activityCount` matching
 the feature count. Each of its 1 to 100 features has `MultiLineString` geometry
 and the Solid Tours activity summary contract. The total collection is limited
@@ -144,25 +149,27 @@ Each feature's properties use `activityType` (`walking` or `cycling`),
 pace plus steps; cycling summaries use `averageSpeedKmh`. Active minutes are
 rounded to five minutes and estimated walking steps to 100.
 
-The same-origin dashboard endpoint is:
+The same-origin dashboard endpoint requires an explicit Dataspace partition:
 
 ```bash
-GET /environmental/scenario
 GET /environmental/scenario?dataspaceId=test
 ```
 
-The schema-v2 response exposes `routes: null` unless its status is `ready`.
-Ready responses may contain an empty array when no route reaches the configured
-minimum number of distinct WebIDs. Production configuration enforces at least
-two distinct WebIDs per route and applies the same threshold independently to
-walking and cycling details. Route-level contributor, activity, and distance
-aggregates include every contribution once the route threshold is met; a
-walking or cycling detail remains `null` until that activity type independently
-meets the threshold. Matching routes are grouped by a SHA-256 key over
-coordinates rounded to five decimals, with adjacent duplicates removed and
-direction plus segment order canonicalised. Walking pace and cycling speed are
-aggregated separately. Completion dates, Pod URLs, WebIDs, run IDs, request IDs,
-raw properties, and internal errors are never returned. Responses use
+A missing or invalid `dataspaceId` returns `400`; an unknown configured
+partition returns `404`. Neither case returns the combined cross-registry state.
+For a valid partition, the schema-v2 response exposes `routes: null` unless its
+status is `ready`. The default and minimum configuration publishes a route from
+one distinct WebID and applies that same minimum independently to walking and
+cycling details. Route-level contributor, activity, and distance aggregates
+include every contribution once the route minimum is met; a walking or cycling
+detail remains `null` until that activity type independently meets the configured
+minimum. Matching routes are grouped by a SHA-256 key over coordinates rounded
+to five decimals, with adjacent duplicates removed and direction plus segment
+order canonicalised. Walking pace and cycling speed are aggregated separately.
+Completion dates, Pod URLs, WebIDs, run IDs, request IDs, raw properties, and
+internal errors are never returned. With one contributor, the published geometry
+and statistics can nevertheless be linked to that person through outside
+knowledge; the response is de-identified, not anonymous. Responses use
 `Cache-Control: no-store`. Raw activity data and sanitized output are not stored
 in SQLite; only request and access status are durable.
 

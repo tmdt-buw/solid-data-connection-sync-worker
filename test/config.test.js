@@ -7,17 +7,17 @@ import {
   resolveEnvironmentalRegistries,
 } from "../src/config.js";
 
-test("environmental aggregation threshold cannot be configured below two", async () => {
-  assert.equal(config.environmentalScenario.minDonorsPerRoute >= 2, true);
+test("environmental aggregation threshold defaults to one and cannot go below it", async () => {
+  assert.equal(config.environmentalScenario.minDonorsPerRoute, 1);
   const previous = process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE;
-  process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE = "1";
+  process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE = "0";
   try {
     const reloaded = await import(`../src/config.js?minimum-k=${Date.now()}`);
-    assert.equal(reloaded.config.environmentalScenario.minDonorsPerRoute, 2);
+    assert.equal(reloaded.config.environmentalScenario.minDonorsPerRoute, 1);
 
-    process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE = "2";
+    process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE = "1";
     const configured = await import(`../src/config.js?configured-k=${Date.now()}`);
-    assert.equal(configured.config.environmentalScenario.minDonorsPerRoute, 2);
+    assert.equal(configured.config.environmentalScenario.minDonorsPerRoute, 1);
   } finally {
     if (previous === undefined) {
       delete process.env.ENVIRONMENTAL_SCENARIO_MIN_DONORS_PER_ROUTE;
