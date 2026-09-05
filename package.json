@@ -1,6 +1,6 @@
 {
   "name": "solid-data-connection-sync-worker",
-  "version": "0.1.12",
+  "version": "0.1.13",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
@@ -9,6 +9,7 @@
     "dev": "node --watch src/index.js",
     "check": "node --check src/index.js && node --check src/config.js && node --check src/customApi.js && node --check src/db.js && node --check src/environmentalScenarioApi.js && node --check src/environmentalScenarioModel.js && node --check src/environmentalScenarioScheduler.js && node --check src/environmentalScenarioSource.js && node --check src/homeAssistant.js && node --check src/scheduler.js && node --check src/solidAuth.js && node --check src/solidConnections.js && node --check src/syncJob.js && node --check src/statisticsModel.js && node --check src/statisticsPod.js && node --check src/statisticsScheduler.js && node --check src/statisticsSources.js && node --check src/statisticsUrlSafety.js && node --check src/legacyStatisticsCleanup.js && node --check scripts/cleanup-legacy-statistics.js",
     "statistics:cleanup-legacy": "node scripts/cleanup-legacy-statistics.js",
+    "cache:check-deployment": "node scripts/check-public-cache.js",
     "test": "node --test"
   },
   "dependencies": {

@@ -238,6 +238,12 @@ export const config = {
     "SOLID_SYNC_WORKER_CLIENT_SECRET"
   ),
   allowedOrigins: listEnv("WORKER_ALLOWED_ORIGINS"),
+  publicCache: {
+    enabled: booleanEnv("PUBLIC_CACHE_ENABLED", true),
+    monitoringIntervalMs: integerEnv("PUBLIC_CACHE_MONITORING_REFRESH_SECONDS", 3600, { min: 60, max: 86400 }) * 1000,
+    catalogIntervalMs: integerEnv("PUBLIC_CACHE_CATALOG_REFRESH_SECONDS", 300, { min: 30, max: 3600 }) * 1000,
+    refreshTimeoutMs: integerEnv("PUBLIC_CACHE_REFRESH_TIMEOUT_SECONDS", 120, { min: 15, max: 300 }) * 1000,
+  },
   environmentalScenario: {
     enabled: booleanEnv("ENVIRONMENTAL_SCENARIO_ENABLED", false),
     pollSeconds: integerEnv("ENVIRONMENTAL_SCENARIO_POLL_SECONDS", 30, {

@@ -1,4 +1,7 @@
 import express from "express";
+import { readFileSync } from "node:fs";
+import { PublicCacheScheduler } from "./publicCacheScheduler.js";
+import { registerPublicCacheRoutes } from "./publicCacheApi.js";
 import { config, syncIntervalMinutes } from "./config.js";
 import { WorkerDatabase } from "./db.js";
 import { SolidAuthManager } from "./solidAuth.js";
@@ -19,6 +22,8 @@ const environmentalScenarioScheduler = new EnvironmentalScenarioScheduler({
   authManager,
 });
 const registrationSyncTimers = new Map();
+const publicCacheScheduler = new PublicCacheScheduler();
+const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 const app = express();
 app.disable("x-powered-by");
@@ -32,12 +37,15 @@ function checkOrigin(req, res, next) {
 }
 
 registerSharedEnvironmentalScenarioRoute(app, environmentalScenarioScheduler, config.allowedOrigins);
+registerPublicCacheRoutes(app, publicCacheScheduler, { version, allowedOrigins: config.allowedOrigins });
 app.use(checkOrigin);
 
 app.get("/health", (_req, res) => {
   res.json({
     ok: true,
     service: "solid-data-connection-sync-worker",
+    version,
+    publicCache: publicCacheScheduler.getHealth(),
     syncIntervalMinutes,
     authMode: config.authMode,
     workerWebId: config.workerWebId,
@@ -150,11 +158,13 @@ app.listen(config.port, () => {
   scheduler.start();
   statisticsScheduler.start();
   environmentalScenarioScheduler.start();
+  publicCacheScheduler.start();
 });
 
 process.on("SIGTERM", () => {
   scheduler.stop();
   statisticsScheduler.stop();
   environmentalScenarioScheduler.stop();
+  publicCacheScheduler.stop();
   process.exit(0);
 });

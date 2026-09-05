@@ -374,3 +374,120 @@ Statistics service fetches accept HTTPS targets only, reject credentials,
 local/internal host names, and private or reserved IP literals, and do not
 follow redirects. Deployments should additionally enforce DNS resolution or an
 egress allowlist to protect against DNS rebinding at the network boundary.
+
+## Shared public-data cache
+
+The same single worker now warms public Environmental Monitoring sources and
+public catalog metadata independently of visitors. No additional worker, service
+account, database migration, or volume is needed. Do not run a second worker for
+each frontend. The existing shared tour aggregation and its consent checks are
+separate and unchanged.
+
+Defaults (also configurable in Compose):
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `PUBLIC_CACHE_ENABLED` | `true` | Enable background warming |
+| `PUBLIC_CACHE_MONITORING_REFRESH_SECONDS` | `3600` | Monitoring source refresh |
+| `PUBLIC_CACHE_CATALOG_REFRESH_SECONDS` | `300` | Public catalog refresh |
+| `PUBLIC_CACHE_REFRESH_TIMEOUT_SECONDS` | `120` | Bound a complete refresh |
+
+Warming starts at process startup and repeats after each completed refresh;
+overlapping refreshes are coalesced. Entries expire at their configured interval
+and are not served indefinitely during upstream failures. This is a RAM cache:
+restarting clears it and triggers a new warm-up. No data is written to Pods or
+SQLite by this cache. The browser still loads on opening and once an hour while
+Environmental Monitoring stays open. Type changes do not refetch sources.
+
+Monitoring uses the 30 fixed URLs in `src/publicMonitoringSources.js`, mirrored
+from the frontend's sensor, station, bicycle, and Open-Meteo configuration. Keep
+these lists aligned when adding a source. Full source text/history is retained,
+compressed once during warming and served with negotiated gzip. Limits are
+32 MiB per monitoring document and 128 MiB uncompressed per refresh. Synthetic
+weather generation remains an explicit browser action, outside this cache.
+
+Catalog discovery uses `STATISTICS_REGISTRIES_JSON` even when statistics are
+disabled. Only the registries selected by the current catalog viewer are used.
+The crawl follows public registry entries, public WebIDs, catalog roots and
+dataset metadata, **not** `downloadURL`/`accessURL` files or ACL resources. All
+requests are anonymous: no service credentials, cookies or authorization headers.
+RDF metadata about a restricted distribution may itself be public; its access
+rights are preserved and the distribution is not fetched. Protected metadata
+remains a direct authenticated browser read. Own metadata bypasses the cache so
+edits/deletions appear immediately. Authenticated catalog roots are re-read to
+include private dataset references. Incomplete registry discovery falls back to
+the normal browser traversal rather than hiding members.
+
+Catalog limits: 16 configured registries, 256 entries per registry, 2048 metadata
+documents / 32 MiB per registry, 1 MiB per RDF document, and 64 MiB / 10000 reads
+across a refresh. Shared references are fetched once across registries. Truncated
+or unavailable parts fall back to the browser's existing access checks. Failed
+rechecks evict affected public copies; newly restricted metadata can remain
+visible until its bounded cache expiry. This does not cache private health data
+or change the tour scheduler's shorter permission/revocation interval.
+
+The public transport accepts HTTPS only, validates the actual DNS connection
+addresses against private/reserved ranges, and refuses redirects. Client query
+parameters only select **already configured, already warmed** sources; requests
+cannot trigger an arbitrary URL fetch. GET routes permit configured
+`WORKER_ALLOWED_ORIGINS` and exact localhost/loopback origins, without credentials.
+Other worker endpoints keep their existing origin guard.
+
+### API contract (schema version 1)
+
+The reverse proxy strips `/sync-worker` from these paths:
+
+| GET path | Response |
+| --- | --- |
+| `/public-cache/health` | Worker package version, capabilities, available/total source counts, refresh intervals |
+| `/public-cache/monitoring?source=<encoded exact URL>` | Full public JSON source, `X-Cache-Updated-At`; gzip when accepted |
+| `/public-cache/catalog?registry=<encoded registry URL>` | Snapshot metadata, public member/catalog mappings, first page of RDF documents |
+
+Catalog responses contain `schemaVersion`, `registryUrl`, `revision`, `status`
+(`ready`/`partial`), `discoveryComplete`, `failureCount`, `updatedAt`, `expiresAt`,
+`members: [{webId,catalogUrl}]`, `documents: [{url,body,contentType}]`, and
+`nextOffset`. Pages contain at most 20 documents / approximately 2 MiB of RDF;
+subsequent pages omit members and require `offset` and the original `revision`.
+Do not mix revisions. Relative IRIs must be resolved against each original
+document URL, not the cache endpoint.
+
+Errors use `{error: string}`: 400 malformed query, 403 disallowed origin,
+404 unconfigured source/registry, 409 changed revision, 503 cold/expired cache.
+Responses are `Cache-Control: no-store`; only the worker owns the bounded cache.
+The frontend falls back to direct public reads when caching is unavailable.
+There is deliberately **no fallback** from `/environmental/scenario/shared` to
+the old dataspace-scoped endpoint, since that would expand old donation consent.
+
+### Deployment and verification
+
+1. Publish the changed worker, Environmental Monitoring and catalog through the
+   normal versioning workflow; include reviewed new files. Wait for the relevant
+   image/package actions to complete. The Dataspace Manager embed must contain
+   the newly built catalog package.
+2. In the central worker's existing Compose/Portainer stack, pull and recreate
+   `solid-data-connection-sync-worker` using the new image. Preserve its `/data`
+   volume. Keep the five registries and approved browser origins configured.
+3. Update the frontend/manager images on all five instances. Each
+   `/sync-worker/*` proxy must still target that same central worker. Localhost
+   defaults to the test domain's proxy, not a separate local worker.
+4. Run this read-only check after the first warm-up, once per frontend domain:
+
+   ```powershell
+   node .\scripts\check-public-cache.js https://solid-dataspace-test.tmdt.info
+   ```
+
+   You can also pass a complete worker base URL ending in `/sync-worker`, or run
+   `npm run cache:check-deployment -- https://solid-dataspace-test.tmdt.info`.
+   The check logs counts/status only, never donor identities or routes. A shared
+   endpoint 404 indicates an old/wrong worker image or proxy target; clicking
+   donation approval again cannot repair that. A compatible but empty shared
+   feed is a different issue: check donation state and existing shared-purpose
+   consent. Legacy scoped donations are not silently promoted; create a new
+   request through the existing donation-reset flow if needed. Reload the open
+   Monitoring view after updating/approving instead of waiting its hourly refresh.
+
+For an independently hosted frontend without a `/sync-worker` proxy, configure
+the cache base explicitly (`VITE_PUBLIC_CACHE_URL` at Monitoring build time;
+`PUBLIC_CACHE_URL` in the catalog runtime environment, exposed as
+`window._env_.PUBLIC_CACHE_URL`). Include that frontend origin in the worker
+allowlist. Both values point to a base ending in `/sync-worker/public-cache`.
