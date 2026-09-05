@@ -296,6 +296,7 @@ export class EnvironmentalScenarioScheduler {
       [COMBINED_DATASPACE, emptyPublicState("idle", this.now())],
     ]);
     this.lastErrorCode = "";
+    this.sharedPublicState = emptyPublicState("idle", this.now());
   }
 
   hasRegistryDiscovery() {
@@ -375,6 +376,10 @@ export class EnvironmentalScenarioScheduler {
     return requested === "legacy";
   }
 
+  getSharedPublicState() {
+    return structuredClone(this.sharedPublicState);
+  }
+
   getHealth() {
     return {
       enabled: Boolean(this.config?.enabled),
@@ -386,6 +391,7 @@ export class EnvironmentalScenarioScheduler {
   }
 
   failClosedPublicStates(status = "unavailable") {
+    this.sharedPublicState = emptyPublicState(status, this.now());
     const dataspaceIds = new Set([
       COMBINED_DATASPACE,
       ...[...this.publicStates.keys()].filter(
@@ -948,6 +954,7 @@ export class EnvironmentalScenarioScheduler {
         source.donorKey
       );
       cached.dataspaceIds = [...run.dataspaceIds];
+      cached.publicationScope = run.publicationScope;
       this.setSourceStatus(source, "ready");
       return;
     }
@@ -985,6 +992,7 @@ export class EnvironmentalScenarioScheduler {
       fingerprint: parsed.fingerprint,
       activities: parsed.activities,
       dataspaceIds: [...active.dataspaceIds],
+      publicationScope: active.publicationScope,
     });
     this.store.updateEnvironmentalRun(
       run.scenarioRunId,
@@ -1038,6 +1046,21 @@ export class EnvironmentalScenarioScheduler {
       states.set(dataspaceId, state);
     }
     this.publicStates = states;
+    // The internal combined state includes old, scoped grants and is NOT public.
+    // Only contributions fetched after a new shared request was approved qualify.
+    // One entry per donor/current run prevents double counting across registries.
+    const sharedRoutes = limitPublicEnvironmentalRoutes(
+      aggregateEnvironmentalContributions(
+        [...this.contributions.values()].filter((entry) => entry.publicationScope === "shared"),
+        { minDonorsPerRoute: this.config.minDonorsPerRoute || 1 }
+      )
+    );
+    this.sharedPublicState = emptyPublicState(sharedRoutes.length ? "ready" : "idle", now);
+    if (sharedRoutes.length) {
+      this.sharedPublicState.routes = sharedRoutes;
+      this.sharedPublicState.revision = aggregateRevision(sharedRoutes);
+      this.sharedPublicState.geometryRevision = aggregateGeometryRevision(sharedRoutes);
+    }
   }
 
   async sendAccessRequest(source, marker, run) {
@@ -1071,7 +1094,8 @@ export class EnvironmentalScenarioScheduler {
         run.scenarioRunId,
         attemptedAt,
         source.donorKey,
-        source.dataspaceIds
+        source.dataspaceIds,
+        "shared"
       )
     ) {
       return false;
@@ -1097,6 +1121,7 @@ export class EnvironmentalScenarioScheduler {
       ),
       createdAt: attemptedAt,
       dataspaceIds: frozenRun.dataspaceIds,
+      publicationScope: frozenRun.publicationScope,
       minDonorsPerRoute: this.config.minDonorsPerRoute || 1,
     });
     try {

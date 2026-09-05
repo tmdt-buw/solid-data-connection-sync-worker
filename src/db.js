@@ -69,6 +69,7 @@ export class WorkerDatabase {
         published_at TEXT NOT NULL,
         request_id TEXT NOT NULL UNIQUE,
         request_state TEXT NOT NULL DEFAULT 'not-requested',
+        publication_scope TEXT NOT NULL DEFAULT 'dataspace',
         request_attempted_at TEXT NOT NULL DEFAULT '',
         request_sent_at TEXT NOT NULL DEFAULT '',
         request_location TEXT NOT NULL DEFAULT '',
@@ -144,6 +145,10 @@ export class WorkerDatabase {
       return;
     }
     createV2();
+    if (!oldColumns.has("publication_scope")) {
+      // Previously issued requests keep their original audience after upgrade.
+      this.db.exec("ALTER TABLE environmental_scenario_runs ADD COLUMN publication_scope TEXT NOT NULL DEFAULT 'dataspace'");
+    }
   }
 
   upsertParticipant(input) {
@@ -547,13 +552,18 @@ export class WorkerDatabase {
     scenarioRunId,
     attemptedAt,
     donorKey = "legacy",
-    dataspaceIds
+    dataspaceIds,
+    publicationScope = "dataspace"
   ) {
+    if (!["dataspace", "shared"].includes(publicationScope)) {
+      throw new Error("Unsupported environmental publication scope.");
+    }
     const claim = this.db.transaction(() => {
       const result = this.db
         .prepare(`
           UPDATE environmental_scenario_runs
           SET request_state = 'sending',
+              publication_scope = ?,
               request_attempted_at = ?,
               updated_at = ?
           WHERE donor_key = ?
@@ -561,7 +571,7 @@ export class WorkerDatabase {
             AND active = 1
             AND request_state = 'not-requested'
         `)
-        .run(attemptedAt, attemptedAt, donorKey, scenarioRunId);
+        .run(publicationScope, attemptedAt, attemptedAt, donorKey, scenarioRunId);
       if (result.changes !== 1) return false;
 
       if (Array.isArray(dataspaceIds)) {
@@ -636,6 +646,7 @@ export class WorkerDatabase {
       publishedAt: row.published_at,
       requestId: row.request_id,
       requestState: row.request_state,
+      publicationScope: row.publication_scope,
       requestAttemptedAt: row.request_attempted_at || "",
       requestSentAt: row.request_sent_at || "",
       requestLocation: row.request_location || "",

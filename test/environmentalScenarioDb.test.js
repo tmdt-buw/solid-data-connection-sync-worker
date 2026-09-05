@@ -15,6 +15,36 @@ const runInput = (scenarioRunId, requestId) => ({
   requestId,
 });
 
+test("request scope is durable and cannot be expanded by rediscovery or retry", () => {
+  const directory = mkdtempSync(join(tmpdir(), "environmental-scope-"));
+  const dbPath = join(directory, "worker.sqlite");
+  let store = new WorkerDatabase(dbPath);
+  try {
+    store.activateEnvironmentalRun({ ...runInput("old-run", "old-request"), donorKey: "old", dataspaceIds: ["test"] });
+    store.claimEnvironmentalRequest("old-run", "2026-09-05T10:00:00.000Z", "old", ["test"]);
+    // Simulate an existing multi-donor database from before this migration.
+    store.db.exec("ALTER TABLE environmental_scenario_runs DROP COLUMN publication_scope");
+    store.db.close();
+    store = new WorkerDatabase(dbPath);
+    assert.equal(store.getActiveEnvironmentalRun("old").publicationScope, "dataspace");
+    assert.equal(store.claimEnvironmentalRequest("old-run", "2026-09-05T11:00:00.000Z", "old", ["test", "test2"], "shared"), false);
+    assert.equal(store.getActiveEnvironmentalRun("old").publicationScope, "dataspace");
+    assert.deepEqual(store.getActiveEnvironmentalRun("old").dataspaceIds, ["test"]);
+
+    store.activateEnvironmentalRun({ ...runInput("new-run", "new-request"), donorKey: "new", dataspaceIds: ["test"] });
+    assert.equal(store.claimEnvironmentalRequest("new-run", "2026-09-05T11:00:00.000Z", "new", ["test"], "shared"), true);
+    assert.equal(store.getActiveEnvironmentalRun("new").publicationScope, "shared");
+    assert.equal(store.claimEnvironmentalRequest("new-run", "2026-09-05T12:00:00.000Z", "new", ["test"], "dataspace"), false);
+    store.db.close();
+    store = new WorkerDatabase(dbPath);
+    assert.equal(store.getActiveEnvironmentalRun("old").publicationScope, "dataspace");
+    assert.equal(store.getActiveEnvironmentalRun("new").publicationScope, "shared");
+  } finally {
+    store.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("environmental run state is durable, single-active, and request-deduplicated", () => {
   const directory = mkdtempSync(join(tmpdir(), "environmental-worker-"));
   const dbPath = join(directory, "worker.sqlite");

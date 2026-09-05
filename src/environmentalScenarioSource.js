@@ -177,7 +177,11 @@ export function buildEnvironmentalAccessRequest({
   createdAt,
   dataspaceIds = [],
   minDonorsPerRoute = 1,
+  publicationScope = "dataspace",
 }) {
+  if (!["dataspace", "shared"].includes(publicationScope)) {
+    throw new Error("Unsupported environmental publication scope.");
+  }
   const contributorMinimum = Math.max(
     1,
     Math.floor(Number(minDonorsPerRoute) || 1)
@@ -199,7 +203,8 @@ export function buildEnvironmentalAccessRequest({
     `  sdm:scenarioRunId "${escapeTurtleLiteral(marker.scenarioRunId)}";`,
     `  sdm:requestId "${escapeTurtleLiteral(requestId)}";`,
     "  sdm:requestedMode acl:Read;",
-    '  sdm:purpose "completed-route-public-display";',
+    `  sdm:purpose "${publicationScope === "shared" ? "completed-route-shared-public-display" : "completed-route-public-display"}";`,
+    `  sdm:publicationScope "${publicationScope}";`,
     '  sdm:dataCategory "route-and-derived-activity-summary";',
     '  sdm:outputVisibility "public";',
     `  sdm:datasetIdentifier "${escapeTurtleLiteral(
@@ -221,7 +226,7 @@ export function buildEnvironmentalAccessRequest({
     ? "A route and its walking or cycling statistics can become publicly visible after one WebID approves access. Direct identifiers are omitted, but the route geometry and derived statistics may describe a single person's contribution."
     : `A route becomes publicly visible after matching contributions from at least ${contributorMinimum} different WebIDs have been approved. Walking or cycling statistics appear when that activity type independently reaches the same minimum. Direct identifiers are omitted from the public response.`;
   lines.push(
-    `  sdm:message "Contribute completed routes and derived activity summaries to a public route display. ${escapeTurtleLiteral(visibilityMessage)}";`
+    `  sdm:message "Environmental Monitoring would like to access your donated data. With your consent, Environmental Monitoring may read your donated routes and calculated activity values and display them publicly. Your source data in your Pod remains protected. ${escapeTurtleLiteral(visibilityMessage)}";`
   );
   lines.push("  .");
   return lines.join("\n");

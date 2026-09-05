@@ -121,6 +121,23 @@ test("access request identifies Environmental Monitoring and requests read only"
   assert.equal(turtle.includes("requesterEmail"), false);
 });
 
+test("shared request uses the agreed public-display copy without deployment details", () => {
+  const turtle = buildEnvironmentalAccessRequest({
+    marker,
+    requestId: "00000000-0000-4000-8000-000000000003",
+    workerWebId: "https://pod.example/worker/profile/card#me",
+    createdAt: "2026-09-05T10:00:00.000Z",
+    publicationScope: "shared",
+    dataspaceIds: ["test"],
+  });
+  assert.match(turtle, /sdm:publicationScope "shared"/);
+  assert.match(turtle, /sdm:purpose "completed-route-shared-public-display"/);
+  assert.match(turtle, /With your consent.*display them publicly/);
+  assert.match(turtle, /source data in your Pod remains protected/);
+  assert.match(turtle, /Direct identifiers are omitted/);
+  assert.doesNotMatch(turtle, /instances|localhost|acl:(?:Write|Append|Control)/i);
+});
+
 test("access request copy reflects a configured higher contributor minimum", () => {
   const parsedMarker = parseEnvironmentalMarker(JSON.stringify(marker), {
     dataUrlPrefix: PREFIX,

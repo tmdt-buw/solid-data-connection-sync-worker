@@ -98,7 +98,8 @@ scenario response. The default minimum is one, so route geometry and derived
 activity statistics can represent a single person's contribution. Registry
 URLs, member WebIDs, and other direct identifiers are never included, but this
 does not make route geometry anonymous or non-identifying. Each route is exposed
-only in the Dataspace partitions recorded when access was requested. The
+in the Dataspace partitions recorded when access was requested. New shared
+public-display requests additionally qualify for the shared feed after approval. The
 discovery limits apply only to the Environmental Monitoring path and do not
 change statistics registry processing.
 
@@ -149,7 +150,42 @@ Each feature's properties use `activityType` (`walking` or `cycling`),
 pace plus steps; cycling summaries use `averageSpeedKmh`. Active minutes are
 rounded to five minutes and estimated walking steps to 100.
 
-The same-origin dashboard endpoint requires an explicit Dataspace partition:
+The dashboard uses a shared endpoint without a Dataspace filter:
+
+```text
+GET /environmental/scenario/shared
+```
+
+It returns the same schema-v2 aggregate to every connected Monitoring view.
+Only donations covered by a new `publicationScope: "shared"` request and a
+successful authenticated read are included. The existing request/approval flow
+is retained; its copy explains reading and public display without deployment
+details. The request uses `sdm:purpose "completed-route-shared-public-display"`
+and `sdm:publicationScope "shared"`. Older Manager builds reject that purpose;
+deploy the updated Manager before users approve new requests.
+
+The scope is frozen atomically with the first request in SQLite. Existing
+requests migrate to `dataspace`, including pending and already granted requests;
+restarts and registry membership changes cannot expand them. To share an old
+donation, reset the health data donation in Solid Tours, share it again, and
+approve its new Environmental Monitoring request. No existing Pod data or ACL
+is changed by the worker upgrade.
+
+The shared feed reads the donor-keyed contributions, not a concatenation of
+per-Dataspace results: a donation found in five registries still counts once.
+Different genuine activities on the same canonical geometry remain separate
+activities, displayed together as one route. Revocation/reset removes results
+at the next successful worker poll; an already open dashboard observes that
+change on its next hourly refresh or when the page is reloaded.
+
+Browser reads allow the configured `WORKER_ALLOWED_ORIGINS` and exact loopback
+hosts (`localhost`, `127.0.0.1`, `[::1]`, with any port). CORS reflects only these
+origins and does not enable credentials. Other endpoints retain their existing
+origin checks. Like the existing route display, these are public derived data,
+not private data protected by CORS; CORS is not authentication. The internal
+combined state containing old scoped donations is never exposed by this route.
+
+The legacy endpoint remains compatible and requires an explicit partition:
 
 ```bash
 GET /environmental/scenario?dataspaceId=test

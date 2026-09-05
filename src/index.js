@@ -8,7 +8,7 @@ import {
   publicStatisticsHealth,
 } from "./statisticsScheduler.js";
 import { EnvironmentalScenarioScheduler } from "./environmentalScenarioScheduler.js";
-import { environmentalScenarioResponse } from "./environmentalScenarioApi.js";
+import { environmentalScenarioResponse, registerSharedEnvironmentalScenarioRoute } from "./environmentalScenarioApi.js";
 
 const store = new WorkerDatabase();
 const authManager = new SolidAuthManager();
@@ -31,6 +31,7 @@ function checkOrigin(req, res, next) {
   return res.status(403).json({ error: "Origin is not allowed." });
 }
 
+registerSharedEnvironmentalScenarioRoute(app, environmentalScenarioScheduler, config.allowedOrigins);
 app.use(checkOrigin);
 
 app.get("/health", (_req, res) => {

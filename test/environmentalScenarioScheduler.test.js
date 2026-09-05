@@ -317,6 +317,7 @@ test("configured former owner rehydrates the legacy grant only into combined sta
       "the legacy contribution must not enter the discovered test partition"
     );
     assert.equal(scheduler.publicStates.has("legacy"), false);
+    assert.equal(scheduler.getSharedPublicState().routes, null, "rehydrated old consent must not enter the shared feed");
   } finally {
     store.db.close();
     rmSync(directory, { recursive: true, force: true });
@@ -471,6 +472,88 @@ test("protected marker fails closed after a previously valid active run", async 
     assert.equal(active.requestState, "sent");
     assert.equal(active.accessState, "unavailable");
     assert.equal(active.lastErrorCode, "marker-unavailable");
+  } finally {
+    store.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("one donation discovered in five registries receives one request and is counted once", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "environmental-five-registries-"));
+  const store = new WorkerDatabase(join(directory, "worker.sqlite"));
+  const ids = ["test", "test2", "dace", "stadt-wuppertal", "timberconnect"];
+  const registries = ids.map((id) => ({ id, url: `https://registry.example/${id}/` }));
+  const inbox = "https://pod.example/laura/inbox/";
+  const profileUrl = OWNER_WEBID.split("#")[0];
+  let granted = false;
+  let present = true;
+  let requests = 0;
+  let fullReads = 0;
+  const publicFetch = async (input) => {
+    const url = String(input).split("#")[0];
+    const registry = registries.find((item) => item.url === url);
+    let body;
+    if (registry) {
+      body = `@prefix ldp: <http://www.w3.org/ns/ldp#>. <${url}> a ldp:BasicContainer; ldp:contains <${url}member.ttl>.`;
+    } else if (registries.some((item) => `${item.url}member.ttl` === url)) {
+      body = `@prefix foaf: <http://xmlns.com/foaf/0.1/>. <#it> foaf:member <${OWNER_WEBID}>.`;
+    } else if (url === profileUrl) {
+      body = `@prefix pim: <http://www.w3.org/ns/pim/space#>. @prefix ldp: <http://www.w3.org/ns/ldp#>. <${OWNER_WEBID}> pim:storage <https://pod.example/laura/>; ldp:inbox <${inbox}>.`;
+    } else if (url === MARKER_URL) {
+      return responseAt(url, present ? JSON.stringify(publishedMarker()) : "", {
+        status: present ? 200 : 404, headers: { "Content-Type": "application/json" },
+      });
+    } else if (url === ACTIVITY_URL) {
+      return responseAt(url, "", { status: 403 });
+    } else {
+      throw new Error(`Unexpected public URL: ${url}`);
+    }
+    return responseAt(url, body, { status: 200, headers: { "Content-Type": "text/turtle" } });
+  };
+  const serviceFetch = async (input, init = {}) => {
+    const url = String(input).split("#")[0];
+    if (url === profileUrl) return publicFetch(input);
+    if (url === inbox && init.method === "POST") {
+      requests += 1;
+      assert.match(init.body, /sdm:publicationScope "shared"/);
+      return responseAt(url, "", { status: 201 });
+    }
+    if (url === ACTIVITY_URL) {
+      if (!granted) return responseAt(url, "", { status: 403 });
+      if (new Headers(init.headers).get("If-None-Match") === '"donation"') {
+        return responseAt(url, null, { status: 304 });
+      }
+      fullReads += 1;
+      return responseAt(url, singleActivityBundle(RUN_ID, "walking"), {
+        status: 200, headers: { "Content-Type": "application/geo+json", ETag: '"donation"' },
+      });
+    }
+    throw new Error(`Unexpected authenticated URL: ${url}`);
+  };
+  const scheduler = new EnvironmentalScenarioScheduler({
+    store, workerIdentity, publicFetch,
+    authManager: { runWithServiceFetch: (action) => action(serviceFetch, "service") },
+    scenarioConfig: legacyScenarioConfig({ registries }),
+  });
+  try {
+    await scheduler.run();
+    assert.equal(scheduler.sources.size, 1);
+    assert.equal(requests, 1);
+    assert.equal(scheduler.getSharedPublicState().routes, null);
+    granted = true;
+    await scheduler.run();
+    await scheduler.run();
+    assert.equal(requests, 1);
+    assert.equal(fullReads, 1);
+    const shared = scheduler.getSharedPublicState();
+    assert.equal(shared.routes.length, 1);
+    assert.equal(shared.routes[0].aggregate.activityCount, 1);
+    assert.equal(shared.routes[0].aggregate.contributorCount, 1);
+    for (const id of ids) assert.deepEqual(scheduler.getPublicState(id), shared);
+    assert.doesNotMatch(JSON.stringify(shared), /pod\.example|laura|scenarioRunId|requestId/);
+    present = false;
+    await scheduler.run();
+    assert.equal(scheduler.getSharedPublicState().routes, null, "reset removes the shared result");
   } finally {
     store.db.close();
     rmSync(directory, { recursive: true, force: true });
@@ -853,6 +936,22 @@ test("one-donor public states remain isolated between configured Dataspaces", ()
   assert.equal(scheduler.hasPublicDataspaceId("test"), true);
   assert.equal(scheduler.hasPublicDataspaceId("test2"), true);
   assert.equal(scheduler.hasPublicDataspaceId("stadt-wuppertal"), false);
+  assert.equal(scheduler.getSharedPublicState().routes, null, "old scoped consent is never shared");
+
+  // Only the first donor approved the new public-display request. Finding that
+  // same donation through all five registries must not multiply its activity.
+  scheduler.contributions.get("donor-a").publicationScope = "shared";
+  scheduler.contributions.get("donor-a").dataspaceIds = ["test", "test2", "dace", "stadt-wuppertal", "timberconnect"];
+  scheduler.rebuildPublicStates();
+  const shared = scheduler.getSharedPublicState();
+  assert.equal(shared.routes.length, 1);
+  assert.equal(shared.routes[0].aggregate.activityCount, 1);
+  assert.equal(shared.routes[0].aggregate.contributorCount, 1);
+  assert.equal(shared.routes[0].aggregate.cycling, null, "legacy contribution cannot affect shared metrics");
+  shared.routes.length = 0;
+  assert.equal(scheduler.getSharedPublicState().routes.length, 1, "callers cannot mutate the cached state");
+  scheduler.failClosedPublicStates();
+  assert.equal(scheduler.getSharedPublicState().routes, null);
 });
 
 test("scheduler publishes each Dataspace route and activity statistics from one donor", async () => {
@@ -1132,6 +1231,10 @@ test("single-donor scheduler publishes sanitized results and handles grant, revo
     assert.equal(store.getActiveEnvironmentalRun().accessState, "waiting");
     assert.equal(inboxPosts, 1);
     assert.match(requestBody, /sdm:requestedMode acl:Read/);
+    assert.match(requestBody, /sdm:purpose "completed-route-shared-public-display"/);
+    assert.match(requestBody, /sdm:publicationScope "shared"/);
+    assert.equal(store.getActiveEnvironmentalRun().publicationScope, "shared");
+    assert.equal(scheduler.getSharedPublicState().routes, null, "sending a request is not consent");
 
     await scheduler.run();
     assert.equal(inboxPosts, 1, "same run must not post twice");
@@ -1139,6 +1242,7 @@ test("single-donor scheduler publishes sanitized results and handles grant, revo
     granted = true;
     await scheduler.run();
     const oneDonorState = scheduler.getPublicState();
+    assert.deepEqual(scheduler.getSharedPublicState(), oneDonorState);
     assert.equal(oneDonorState.status, "ready");
     assert.equal(oneDonorState.routes.length, 2);
     assert.equal(
@@ -1166,6 +1270,7 @@ test("single-donor scheduler publishes sanitized results and handles grant, revo
     await scheduler.run();
     assert.equal(scheduler.getPublicState().status, "ready");
     assert.equal(conditionalActivityGets, 1);
+    assert.equal(scheduler.getSharedPublicState().routes.length, 2, "conditional refresh retains the approved scope");
 
     const restartedScheduler = new EnvironmentalScenarioScheduler({
       store,
@@ -1179,6 +1284,7 @@ test("single-donor scheduler publishes sanitized results and handles grant, revo
     await restartedScheduler.run();
     assert.equal(restartedScheduler.getPublicState().status, "ready");
     assert.equal(restartedScheduler.getPublicState().routes.length, 2);
+    assert.equal(restartedScheduler.getSharedPublicState().routes.length, 2);
     assert.equal(restartedScheduler.contributions.size, 1);
     assert.equal(fullActivityGets, 2, "restart must rehydrate without a 304");
 
@@ -1192,6 +1298,7 @@ test("single-donor scheduler publishes sanitized results and handles grant, revo
     await restartedScheduler.run();
     assert.equal(restartedScheduler.getPublicState().status, "idle");
     assert.equal(restartedScheduler.getPublicState().routes, null);
+    assert.equal(restartedScheduler.getSharedPublicState().routes, null);
     assert.equal(store.getActiveEnvironmentalRun().accessState, "revoked");
     assert.equal(inboxPosts, 1);
 
