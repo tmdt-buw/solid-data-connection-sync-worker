@@ -109,7 +109,7 @@ test("access request identifies Environmental Monitoring and requests read only"
   assert.match(turtle, /sdm:purpose "completed-route-public-display"/);
   assert.match(turtle, /sdm:dataCategory "route-and-derived-activity-summary"/);
   assert.match(turtle, /sdm:outputVisibility "public"/);
-  assert.match(turtle, /sdm:datasetTitle "Completed Solid Tours activities"/);
+  assert.match(turtle, /sdm:datasetTitle "Completed City Tours activities"/);
   assert.match(turtle, /can become publicly visible after one WebID approves access/);
   assert.match(turtle, /Direct identifiers are omitted/);
   assert.match(turtle, /may describe a single person's contribution/);

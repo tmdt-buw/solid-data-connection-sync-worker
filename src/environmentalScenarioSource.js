@@ -210,8 +210,8 @@ export function buildEnvironmentalAccessRequest({
     `  sdm:datasetIdentifier "${escapeTurtleLiteral(
       marker.datasetIdentifier
     )}";`,
-    '  sdm:datasetTitle "Completed Solid Tours activities";',
-    `  dct:title "Completed Solid Tours activities";`,
+    '  sdm:datasetTitle "Completed City Tours activities";',
+    `  dct:title "Completed City Tours activities";`,
     `  sdm:datasetAccessUrl <${marker.distributionUrl}>;`,
   ];
   for (const dataspaceId of [...new Set(dataspaceIds)]

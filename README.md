@@ -60,7 +60,7 @@ POST /participants
 ## Environmental Monitoring scenario
 
 The optional Environmental Monitoring scheduler reuses the worker service WebID
-and OIDC client. Every 30 seconds it discovers Solid Tours donors through one or
+and OIDC client. Every 30 seconds it discovers City Tours donors through one or
 more Dataspace registries. For each donor and new `scenarioRunId` it makes at
 most one custom `sdm:AccessRequest` for read-only access to the corresponding
 restricted activity snapshot. A donor who is a member of multiple registries
@@ -126,7 +126,7 @@ succeeds. It normally contains a schema-3.0 GeoJSON `FeatureCollection`. Its
 top-level `properties` are `source: "solid-tours"`, the matching `scenarioRunId`,
 `donationScope: "all-completed-activities"`, and an `activityCount` matching
 the feature count. Each of its 1 to 100 features has `MultiLineString` geometry
-and the Solid Tours activity summary contract. The total collection is limited
+and the City Tours activity summary contract. The total collection is limited
 to 20,000 coordinate points and the configured byte limit. Schema-2.0 single
 `Feature` snapshots remain readable during migration.
 
@@ -167,7 +167,7 @@ deploy the updated Manager before users approve new requests.
 The scope is frozen atomically with the first request in SQLite. Existing
 requests migrate to `dataspace`, including pending and already granted requests;
 restarts and registry membership changes cannot expand them. To share an old
-donation, reset the health data donation in Solid Tours, share it again, and
+donation, reset the health data donation in City Tours, share it again, and
 approve its new Environmental Monitoring request. No existing Pod data or ACL
 is changed by the worker upgrade.
 

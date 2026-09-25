@@ -823,7 +823,7 @@ export class EnvironmentalScenarioScheduler {
       this.contributions.delete(source.donorKey);
       if (guardedLegacyDonor) this.contributions.delete("legacy");
       if (!historyRun && !hadValidContribution) {
-        // Registry membership does not imply that a Pod publishes Solid Tours.
+        // Registry membership does not imply that a Pod publishes City Tours.
         // A protected/non-public marker is therefore an expected empty signal
         // until this donor has an active or previously valid run.
         this.setSourceStatus(source, "idle");
