@@ -23,7 +23,11 @@ export function fetchPublicDocument(value, { timeoutMs = 15000, maxBytes = 8 * 1
   maxDecodedBytes = maxBytes, accept = "application/json", signal } = {}) {
   const url = parseSafeStatisticsHttpUrl(value);
   if (!url || url.hash) return Promise.reject(new Error("Invalid public cache URL."));
-  if (url.pathname.endsWith(".json.gz")) accept = "application/gzip, application/json;q=0.9";
+  // Browser uploads can use x-gzip; accept the stored bytes without conversion.
+  // https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/MIME_types/Common_types
+  if (url.pathname.endsWith(".json.gz")) {
+    accept = "application/gzip, application/x-gzip, application/json;q=0.9, application/octet-stream;q=0.8, */*;q=0.1";
+  }
   return new Promise((resolve, reject) => {
     // No redirects, cookies, authorization, arbitrary caller headers, or proxy.
     const req = request(url, { method: "GET", lookup: publicLookup, agent: false, signal,
