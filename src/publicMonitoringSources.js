@@ -23,6 +23,7 @@ export const PUBLIC_MONITORING_SOURCES = [
     "Nordbahntrasse_Viadukt_Wichlinghausen_980d5aad-946a-4826-951f-d8bbdc2c4b39",
   ].map((id) => `${pod}gesundestal/public/fetch-data-bicycle/bicycle_${id}.json`),
   `${pod}solidtestpod/public/weatherstation_garden.json`,
+  `${pod}solidtestpod/public/weatherstation_garden.json.gz`,
   `${pod}dbtest_65c/Wetterstation_42111.json`,
   "https://api.open-meteo.com/v1/forecast?latitude=51.256&longitude=7.15&current=temperature_2m,relative_humidity_2m,pressure_msl,wind_speed_10m,uv_index&timezone=Europe%2FBerlin",
   "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=51.256&longitude=7.15&current=nitrogen_dioxide,european_aqi,us_aqi&timezone=Europe%2FBerlin",

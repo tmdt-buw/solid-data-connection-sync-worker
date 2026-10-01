@@ -49,7 +49,10 @@ export class PublicCacheScheduler {
       let bytes = 0;
       await mapLimited(this.sources, 4, async (url) => {
         try {
-          const doc = await this.readDocument(url, { signal, maxBytes: 32 * 1024 * 1024 });
+          const doc = await this.readDocument(url, {
+            signal, maxBytes: 32 * 1024 * 1024,
+            maxDecodedBytes: url.endsWith(".json.gz") ? 128 * 1024 * 1024 : 32 * 1024 * 1024,
+          });
           if (!/json/i.test(doc.contentType)) throw new Error("Expected JSON source.");
           // Preserve source text for the existing station truncation-repair parser.
           const size = Buffer.byteLength(doc.body);

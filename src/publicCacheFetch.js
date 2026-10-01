@@ -1,6 +1,7 @@
 import { request } from "node:https";
 import { lookup } from "node:dns";
 import { parseSafeStatisticsHttpUrl } from "./statisticsUrlSafety.js";
+import { decodePublicDocument } from "./publicDocumentDecode.js";
 
 // Public cache reads never use the worker's Solid session. Resolve and validate
 // the actual connection address, not just the URL, to prevent DNS rebinding.
@@ -19,9 +20,10 @@ export function publicLookup(hostname, options, callback, resolve = lookup) {
 }
 
 export function fetchPublicDocument(value, { timeoutMs = 15000, maxBytes = 8 * 1024 * 1024,
-  accept = "application/json", signal } = {}) {
+  maxDecodedBytes = maxBytes, accept = "application/json", signal } = {}) {
   const url = parseSafeStatisticsHttpUrl(value);
   if (!url || url.hash) return Promise.reject(new Error("Invalid public cache URL."));
+  if (url.pathname.endsWith(".json.gz")) accept = "application/gzip, application/json;q=0.9";
   return new Promise((resolve, reject) => {
     // No redirects, cookies, authorization, arbitrary caller headers, or proxy.
     const req = request(url, { method: "GET", lookup: publicLookup, agent: false, signal,
@@ -42,8 +44,11 @@ export function fetchPublicDocument(value, { timeoutMs = 15000, maxBytes = 8 * 1
         else chunks.push(chunk);
       });
       res.on("error", reject);
-      res.on("end", () => resolve({ url: url.href, body: Buffer.concat(chunks).toString("utf8"),
-        contentType: String(res.headers["content-type"] || accept).split(";", 1)[0] }));
+      res.on("end", () => {
+        const contentType = String(res.headers["content-type"] || accept).split(";", 1)[0];
+        decodePublicDocument(Buffer.concat(chunks), contentType, maxDecodedBytes)
+          .then((document) => resolve({ url: url.href, ...document }), reject);
+      });
     });
     const timer = setTimeout(() => req.destroy(new Error("Public source timed out.")), timeoutMs);
     req.on("close", () => clearTimeout(timer));

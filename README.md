@@ -491,3 +491,16 @@ the cache base explicitly (`VITE_PUBLIC_CACHE_URL` at Monitoring build time;
 `PUBLIC_CACHE_URL` in the catalog runtime environment, exposed as
 `window._env_.PUBLIC_CACHE_URL`). Include that frontend origin in the worker
 allowlist. Both values point to a base ending in `/sync-worker/public-cache`.
+
+## Stored gzip monitoring sources
+
+The fixed public allowlist includes the garden station's `.json.gz` resource as well
+as its legacy JSON. The fetcher requests `application/gzip` for `.json.gz`, validates
+and decompresses the complete file, then gives JSON to the existing monitoring cache.
+Cache API response negotiation remains unchanged. Gzip source bodies are limited to
+32 MiB in transit and 128 MiB after decompression (`maxOutputLength`); ordinary JSON
+keeps its 32 MiB limit. Corrupt gzip is rejected and is not cached.
+
+Deploy this worker and the updated Environmental Monitoring reader before Solid Sync
+0.6.0. Monitoring prefers gzip and falls back to legacy JSON only while gzip returns
+404. Run `node --test test/publicCache.test.js test/publicDocumentDecode.test.js`.
