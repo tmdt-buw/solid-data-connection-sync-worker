@@ -245,6 +245,9 @@ export const config = {
     refreshTimeoutMs: integerEnv("PUBLIC_CACHE_REFRESH_TIMEOUT_SECONDS", 120, { min: 15, max: 300 }) * 1000,
   },
   environmentalScenario: {
+    legacyContinuousWebIds: jsonArrayEnv("ENVIRONMENTAL_SCENARIO_LEGACY_CONTINUOUS_WEBIDS_JSON")
+      .map((value) => normalizeEnvironmentalHttpsUrl(value, { allowHash: true }))
+      .filter(Boolean),
     enabled: booleanEnv("ENVIRONMENTAL_SCENARIO_ENABLED", false),
     pollSeconds: integerEnv("ENVIRONMENTAL_SCENARIO_POLL_SECONDS", 30, {
       min: 10,

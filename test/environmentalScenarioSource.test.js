@@ -24,6 +24,7 @@ test("marker parser enforces the configured per-run activity URL", () => {
     dataUrlPrefix: PREFIX,
   }), {
     status: "published",
+    donationMode: "snapshot",
     scenarioRunId: RUN_ID,
     publishedAt: marker.publishedAt,
     datasetIdentifier: marker.datasetIdentifier,

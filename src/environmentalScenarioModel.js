@@ -234,6 +234,11 @@ export function parseEnvironmentalScenarioBundle(
   }
   if (!bundle || !bundle.properties) invalid("invalid-feature");
 
+  const donationMode = bundle.properties.donationMode || "snapshot";
+  if (bundle.properties.donationMode !== undefined &&
+      (bundle.properties.donationMode !== "continuous" || bundle.type !== "FeatureCollection")) {
+    invalid("invalid-donation-mode");
+  }
   let activities;
   if (bundle.type === "Feature") {
     const properties = bundle.properties;
@@ -273,6 +278,7 @@ export function parseEnvironmentalScenarioBundle(
 
   return {
     fingerprint,
+    donationMode,
     activities,
     // Deprecated compatibility aliases for consumers that only understand the
     // original single-activity response. Bulk-aware consumers use activities[].

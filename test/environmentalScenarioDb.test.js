@@ -501,3 +501,23 @@ test("legacy single-run schema migrates without losing request state", () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+
+test("donation mode migrates to snapshot and is frozen with the request", () => {
+  const store = new WorkerDatabase(":memory:");
+  try {
+    store.activateEnvironmentalRun(runInput("old", "old-request"));
+    store.claimEnvironmentalRequest("old", "2026-10-02T10:00:00Z");
+    store.db.exec("ALTER TABLE environmental_scenario_runs DROP COLUMN donation_mode");
+    store.migrateEnvironmentalScenario();
+    assert.equal(store.getActiveEnvironmentalRun().donationMode, "snapshot");
+    assert.equal(store.claimEnvironmentalRequest("old", "2026-10-02T11:00:00Z", "legacy", undefined, "shared", "continuous"), false);
+    assert.equal(store.getActiveEnvironmentalRun().donationMode, "snapshot");
+    store.activateEnvironmentalRun(runInput("new", "new-request"));
+    assert.equal(store.claimEnvironmentalRequest("new", "2026-10-02T11:00:00Z", "legacy", undefined, "shared", "continuous"), true);
+    store.migrateEnvironmentalScenario();
+    assert.equal(store.getActiveEnvironmentalRun().donationMode, "continuous");
+    assert.equal(store.claimEnvironmentalRequest("new", "2026-10-02T12:00:00Z"), false);
+    assert.equal(store.getActiveEnvironmentalRun().donationMode, "continuous");
+  } finally { store.db.close(); }
+});

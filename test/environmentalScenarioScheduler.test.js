@@ -1375,3 +1375,79 @@ test("scheduler refuses a scenario resource that is publicly readable without au
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+
+for (const mode of ["new", "allowlisted", "other-account"]) {
+  test(`continuous donation: ${mode}, refresh, restart and revoke`, async () => {
+    const store = new WorkerDatabase(":memory:");
+    let marker = publishedMarker();
+    let bundle = JSON.parse(activityBundle());
+    if (mode === "new") {
+      marker.donationMode = "continuous";
+      bundle.properties.donationMode = "continuous";
+    }
+    let granted = false;
+    let requests = 0;
+    let requestBody = "";
+    const serviceFetch = async (input, init = {}) => {
+      const url = String(input).split("#")[0];
+      if (url === ACTIVITY_URL) return responseAt(url, granted ? JSON.stringify(bundle) : "", {
+        status: granted ? 200 : 403, headers: { "Content-Type": "application/geo+json", ETag: '"v1"' },
+      });
+      if (url.endsWith("/profile/card")) return responseAt(url,
+        `<${OWNER_WEBID}> <http://www.w3.org/ns/ldp#inbox> <https://pod.example/laura/inbox/>.`,
+        { status: 200, headers: { "Content-Type": "text/turtle" } });
+      if (url.endsWith("/inbox/") && init.method === "POST") {
+        requests++; requestBody = init.body;
+        return responseAt(url, "", { status: 201 });
+      }
+      throw new Error(`Unexpected service request ${url}`);
+    };
+    const options = {
+      store, workerIdentity,
+      scenarioConfig: legacyScenarioConfig({ legacyContinuousWebIds: mode === "allowlisted" ? [OWNER_WEBID] : [] }),
+      authManager: { runWithServiceFetch: action => action(serviceFetch) },
+      publicFetch: async input => String(input) === MARKER_URL
+        ? responseAt(MARKER_URL, JSON.stringify(marker), { status: 200 })
+        : responseAt(ACTIVITY_URL, "", { status: 403 }),
+    };
+    let scheduler = new EnvironmentalScenarioScheduler(options);
+    try {
+      await scheduler.run();
+      assert.equal(requests, 1);
+      assert.equal(store.getActiveEnvironmentalRun().donationMode, mode === "new" ? "continuous" : "snapshot");
+      if (mode === "new") {
+        assert.match(requestBody, /completed-route-shared-public-display-continuous/);
+        assert.match(requestBody, /future until you revoke/);
+      }
+      granted = true;
+      await scheduler.run();
+      assert.equal(scheduler.getSharedPublicState().routes.length, 2);
+      marker.donationMode = "continuous";
+      bundle.properties.donationMode = "continuous";
+      bundle.features.push(structuredClone(bundle.features[0]));
+      bundle.properties.activityCount++;
+      await scheduler.run();
+      if (mode === "other-account") {
+        assert.equal(scheduler.getSharedPublicState().routes, null);
+        assert.equal(scheduler.getHealth().lastErrorCode, "donation-mode-mismatch");
+        assert.equal(store.getActiveEnvironmentalRun().donationMode, "snapshot");
+      } else {
+        assert.equal(store.getActiveEnvironmentalRun().donationMode, "continuous");
+        for (let refresh = 0; refresh < 2; refresh++) {
+          scheduler = new EnvironmentalScenarioScheduler({ ...options, scenarioConfig: legacyScenarioConfig() });
+          await scheduler.run();
+          const walking = scheduler.getSharedPublicState().routes.find(route => route.aggregate.walking);
+          assert.equal(walking.aggregate.walking.activityCount, 2);
+          assert.equal(walking.aggregate.contributorCount, 1);
+          assert.equal(scheduler.contributions.size, 1);
+        }
+        granted = false;
+        await scheduler.run();
+        assert.equal(scheduler.getSharedPublicState().routes, null);
+        assert.equal(store.getActiveEnvironmentalRun().accessState, "revoked");
+      }
+      assert.equal(requests, 1, "updates reuse the original grant");
+    } finally { store.db.close(); }
+  });
+}

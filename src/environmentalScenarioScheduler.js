@@ -981,7 +981,14 @@ export class EnvironmentalScenarioScheduler {
     });
     const active = this.store.getActiveEnvironmentalRun(source.donorKey);
     if (!active || active.scenarioRunId !== run.scenarioRunId) return;
-    if (active.sourceFingerprint && active.sourceFingerprint !== parsed.fingerprint) {
+    const legacyUpgrade = active.donationMode === "snapshot" &&
+      (this.config.legacyContinuousWebIds || []).includes(source.ownerWebId) &&
+      marker.donationMode === "continuous" && parsed.donationMode === "continuous";
+    const donationMode = legacyUpgrade ? "continuous" : (active.donationMode || "snapshot");
+    if (parsed.donationMode !== donationMode || (marker.donationMode || "snapshot") !== donationMode) {
+      throw new InvalidEnvironmentalScenarioError("donation-mode-mismatch");
+    }
+    if (donationMode !== "continuous" && active.sourceFingerprint && active.sourceFingerprint !== parsed.fingerprint) {
       throw new InvalidEnvironmentalScenarioError("snapshot-mutated");
     }
     const etag = response.headers.get("etag") || "";
@@ -1002,6 +1009,7 @@ export class EnvironmentalScenarioScheduler {
         lastSuccessAt: checkedAt,
         sourceEtag: etag,
         sourceFingerprint: parsed.fingerprint,
+        donationMode,
         lastErrorCode: "",
       },
       source.donorKey
@@ -1095,7 +1103,8 @@ export class EnvironmentalScenarioScheduler {
         attemptedAt,
         source.donorKey,
         source.dataspaceIds,
-        "shared"
+        "shared",
+        marker.donationMode || "snapshot"
       )
     ) {
       return false;
@@ -1122,6 +1131,7 @@ export class EnvironmentalScenarioScheduler {
       createdAt: attemptedAt,
       dataspaceIds: frozenRun.dataspaceIds,
       publicationScope: frozenRun.publicationScope,
+      donationMode: frozenRun.donationMode,
       minDonorsPerRoute: this.config.minDonorsPerRoute || 1,
     });
     try {

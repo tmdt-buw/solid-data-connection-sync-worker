@@ -70,6 +70,7 @@ export class WorkerDatabase {
         request_id TEXT NOT NULL UNIQUE,
         request_state TEXT NOT NULL DEFAULT 'not-requested',
         publication_scope TEXT NOT NULL DEFAULT 'dataspace',
+        donation_mode TEXT NOT NULL DEFAULT 'snapshot',
         request_attempted_at TEXT NOT NULL DEFAULT '',
         request_sent_at TEXT NOT NULL DEFAULT '',
         request_location TEXT NOT NULL DEFAULT '',
@@ -145,6 +146,9 @@ export class WorkerDatabase {
       return;
     }
     createV2();
+    if (!oldColumns.has("donation_mode")) {
+      this.db.exec("ALTER TABLE environmental_scenario_runs ADD COLUMN donation_mode TEXT NOT NULL DEFAULT 'snapshot'");
+    }
     if (!oldColumns.has("publication_scope")) {
       // Previously issued requests keep their original audience after upgrade.
       this.db.exec("ALTER TABLE environmental_scenario_runs ADD COLUMN publication_scope TEXT NOT NULL DEFAULT 'dataspace'");
@@ -553,17 +557,20 @@ export class WorkerDatabase {
     attemptedAt,
     donorKey = "legacy",
     dataspaceIds,
-    publicationScope = "dataspace"
+    publicationScope = "dataspace",
+    donationMode = "snapshot"
   ) {
     if (!["dataspace", "shared"].includes(publicationScope)) {
       throw new Error("Unsupported environmental publication scope.");
     }
+    if (!["snapshot", "continuous"].includes(donationMode)) throw new Error("Unsupported donation mode.");
     const claim = this.db.transaction(() => {
       const result = this.db
         .prepare(`
           UPDATE environmental_scenario_runs
           SET request_state = 'sending',
               publication_scope = ?,
+              donation_mode = ?,
               request_attempted_at = ?,
               updated_at = ?
           WHERE donor_key = ?
@@ -571,7 +578,7 @@ export class WorkerDatabase {
             AND active = 1
             AND request_state = 'not-requested'
         `)
-        .run(publicationScope, attemptedAt, attemptedAt, donorKey, scenarioRunId);
+        .run(publicationScope, donationMode, attemptedAt, attemptedAt, donorKey, scenarioRunId);
       if (result.changes !== 1) return false;
 
       if (Array.isArray(dataspaceIds)) {
@@ -598,9 +605,13 @@ export class WorkerDatabase {
   updateEnvironmentalRun(scenarioRunId, patch = {}, donorKey = "legacy") {
     const current = this.getEnvironmentalRun(scenarioRunId, donorKey);
     if (!current) return null;
+    if (patch.donationMode !== undefined && !["snapshot", "continuous"].includes(patch.donationMode)) {
+      throw new Error("Unsupported donation mode.");
+    }
     const next = {
       donorKey,
       scenarioRunId,
+      donationMode: patch.donationMode ?? current.donationMode,
       requestState: patch.requestState ?? current.requestState,
       requestAttemptedAt:
         patch.requestAttemptedAt ?? current.requestAttemptedAt,
@@ -618,7 +629,8 @@ export class WorkerDatabase {
     this.db
       .prepare(`
         UPDATE environmental_scenario_runs
-        SET request_state = @requestState,
+        SET donation_mode = @donationMode,
+            request_state = @requestState,
             request_attempted_at = @requestAttemptedAt,
             request_sent_at = @requestSentAt,
             request_location = @requestLocation,
@@ -647,6 +659,7 @@ export class WorkerDatabase {
       requestId: row.request_id,
       requestState: row.request_state,
       publicationScope: row.publication_scope,
+      donationMode: row.donation_mode,
       requestAttemptedAt: row.request_attempted_at || "",
       requestSentAt: row.request_sent_at || "",
       requestLocation: row.request_location || "",
