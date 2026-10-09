@@ -27,7 +27,8 @@ import {
 const RDF_TYPE = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const PIM_STORAGE = "http://www.w3.org/ns/pim/space#storage";
 const LDP_CONTAINS = "http://www.w3.org/ns/ldp#contains";
-const SDP_CATALOG = "https://w3id.org/solid-dcat-profile#catalog";
+const SDP_CATALOG = "http://purl.org/sdp/terms#catalog";
+const LEGACY_SDP_CATALOG = "https://w3id.org/solid-dcat-profile#catalog";
 const DCAT = "http://www.w3.org/ns/dcat#";
 const DCTERMS = "http://purl.org/dc/terms/";
 const STATISTICS = "https://w3id.org/solid-dataspace-manager/statistics#";
@@ -105,7 +106,7 @@ export async function discoverMemberResources(
   const podRoot = storageUrl.href;
   const catalogResourceUrl =
     (profileThing &&
-      (getUrl(profileThing, SDP_CATALOG) || getUrl(profileThing, `${DCAT}catalog`))) ||
+      (getUrl(profileThing, SDP_CATALOG) || getUrl(profileThing, LEGACY_SDP_CATALOG) || getUrl(profileThing, `${DCAT}catalog`))) ||
     `${podRoot}catalog/cat.ttl#it`;
   const activityUrl = new URL(activityResourcePath, podRoot);
   const storageBaseUrl = new URL(podRoot);
@@ -182,6 +183,7 @@ async function containedTurtleResources(containerUrl, fetch) {
 function distributionFields(dataset, datasetThing) {
   let distributionUrl = false;
   let mediaType = false;
+  let semanticModel = false;
   for (const term of getTermAll(datasetThing, `${DCAT}distribution`)) {
     const distributionRef =
       term.termType === "BlankNode" ? `_:${term.value}` : String(term.value || "");
@@ -191,11 +193,12 @@ function distributionFields(dataset, datasetThing) {
     distributionUrl ||=
       valuePresent(distribution, `${DCAT}downloadURL`) ||
       valuePresent(distribution, `${DCAT}accessURL`);
+    semanticModel ||= valuePresent(distribution, `${DCTERMS}conformsTo`);
     mediaType ||=
       valuePresent(distribution, `${DCAT}mediaType`) ||
       valuePresent(distribution, `${DCTERMS}format`);
   }
-  return { distributionUrl, mediaType };
+  return { distributionUrl, mediaType, semanticModel };
 }
 
 export function analyzeCatalogDataset(dataset, resourceUrl) {
@@ -213,6 +216,7 @@ export function analyzeCatalogDataset(dataset, resourceUrl) {
     key: thing.url || resourceUrl,
     kind: isSeries ? "series" : "dataset",
     semanticModel:
+      distributions.semanticModel ||
       valuePresent(thing, `${DCTERMS}conformsTo`) ||
       valuePresent(thing, `${DCAT}conformsTo`),
     fields: {
@@ -260,6 +264,7 @@ export async function loadCatalogItems(catalogResourceUrl, podRoot, fetch) {
     [
       ...getUrlAll(catalogThing, `${DCAT}dataset`),
       ...getUrlAll(catalogThing, `${DCAT}datasetSeries`),
+      ...getUrlAll(catalogThing, `${DCAT}record`),
     ].forEach((url) => {
       if (isStatisticsUrlWithinBase(url, safePodRoot.href)) refs.add(url);
       else unsafeReference();
@@ -279,15 +284,28 @@ export async function loadCatalogItems(catalogResourceUrl, podRoot, fetch) {
     }
   }
   const items = [];
+  let visited = 0;
   for (const resourceUrl of refs) {
+    if (++visited > 1000) {
+      errors.push({ source: "catalog-reference", error: new Error("Catalog metadata limit reached.") });
+      break;
+    }
     if (!isStatisticsUrlWithinBase(resourceUrl, safePodRoot.href)) {
       unsafeReference();
       continue;
     }
     try {
       const dataset = await getSolidDataset(documentUrl(resourceUrl), { fetch });
+      const resource = getThing(dataset, resourceUrl);
+      if (resource && getUrlAll(resource, RDF_TYPE).includes(`${DCAT}CatalogRecord`)) {
+        getUrlAll(resource, "http://xmlns.com/foaf/0.1/primaryTopic").forEach((url) => {
+          if (isStatisticsUrlWithinBase(url, safePodRoot.href)) refs.add(url);
+          else unsafeReference();
+        });
+        continue;
+      }
       const item = analyzeCatalogDataset(dataset, resourceUrl);
-      if (item) items.push(item);
+      if (item && !items.some((existing) => existing.key === item.key)) items.push(item);
     } catch (error) {
       errors.push({ source: documentUrl(resourceUrl), error });
     }

@@ -195,3 +195,17 @@ test("monitoring API serves precompressed complete JSON and negotiates identity 
     assert.equal(requests, 1);
   } finally { await new Promise((resolve) => server.close(resolve)); }
 });
+
+
+test("record-only discovery caches separate distribution metadata without dereferencing data or schemas", async () => {
+  const { resources, calls, readDocument } = fixture();
+  const distribution = `${pod}metadata/distribution.ttl`;
+  resources.set(`${pod}profile/card`, `<#me> <http://www.w3.org/ns/pim/space#storage> <${pod}>; <http://purl.org/sdp/terms#catalog> <${root}#it>.`);
+  resources.set(root, `<#it> a <http://www.w3.org/ns/dcat#Catalog>; <http://www.w3.org/ns/dcat#record> <${dataset}>.`);
+  resources.set(dataset, `<> a <http://www.w3.org/ns/dcat#CatalogRecord>; <http://xmlns.com/foaf/0.1/primaryTopic> <#it>. <#it> a <http://www.w3.org/ns/dcat#Dataset>; <http://www.w3.org/ns/dcat#distribution> <${distribution}#it>.`);
+  resources.set(distribution, `<#it> a <http://www.w3.org/ns/dcat#Distribution>; <http://www.w3.org/ns/dcat#downloadURL> <${pod}private-health.json>; <http://purl.org/dc/terms/conformsTo> <${pod}schema.ttl>.`);
+  const result = await loadPublicCatalog(registry, readDocument);
+  assert.equal(result.status, "ready");
+  assert.deepEqual(result.documents.map(item => item.url).sort(), [root, dataset, distribution].sort());
+  assert.ok(!calls.some(call => [pod + "private-health.json", pod + "schema.ttl"].includes(call.url)));
+});

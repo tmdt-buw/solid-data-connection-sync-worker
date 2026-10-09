@@ -344,3 +344,22 @@ test("catalog survey parser rejects unsupported versions, questions, ratings, an
     await assert.rejects(() => loadCatalogSurveyEvent(resourceUrl, fetch));
   }
 });
+
+
+test("catalog statistics follow canonical records and count distribution-level schemas", async () => {
+  const pod = "https://pod.example/alice/";
+  const root = pod + "catalog/cat.ttl";
+  const record = pod + "custom/record.ttl";
+  const docs = {
+    [root]: `<#it> a <${DCAT}Catalog>; <${DCAT}record> <${record}>.`,
+    [record]: `<> a <${DCAT}CatalogRecord>; <http://xmlns.com/foaf/0.1/primaryTopic> <#dataset>. <#dataset> a <${DCAT}Dataset>; <${DCAT}distribution> <#dist>. <#dist> <${DCAT}downloadURL> <${pod}data.csv>; <${DCTERMS}conformsTo> <${pod}schema.ttl>.`,
+  };
+  const fetch = async url => {
+    const response = new Response(docs[url] || "", { status: docs[url] ? 200 : 404, headers: { "Content-Type": "text/turtle" } });
+    Object.defineProperty(response, "url", { value: String(url) });
+    return response;
+  };
+  const { items } = await loadCatalogItems(root + "#it", pod, fetch);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].semanticModel, true);
+});

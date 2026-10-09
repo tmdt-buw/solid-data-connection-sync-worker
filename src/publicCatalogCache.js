@@ -86,14 +86,22 @@ export async function loadPublicCatalog(registry, readDocument, { signal,
       const root = getThing(catalog, catalogResourceUrl);
       if (!root) throw new Error("Catalog subject is missing.");
       await retain(documentUrl(catalogResourceUrl));
-      const refs = [...new Set([...getUrlAll(root, `${DCAT}dataset`), ...getUrlAll(root, `${DCAT}datasetSeries`)])];
+      const refs = [...new Set([...getUrlAll(root, `${DCAT}dataset`), ...getUrlAll(root, `${DCAT}datasetSeries`), ...getUrlAll(root, `${DCAT}record`)])];
       if (refs.length > maxDocuments) failures++;
       // Outer member concurrency bounds total open requests; no nested fan-out.
-      for (const ref of refs.slice(0, maxDocuments)) {
+      const visited = new Set();
+      for (const ref of refs) {
+        if (visited.has(ref)) continue;
+        if (visited.size >= maxDocuments) { failures++; break; }
+        visited.add(ref);
         try {
           if (!isStatisticsUrlWithinBase(ref, podRoot)) throw new Error("Invalid dataset reference.");
-          await getSolidDataset(documentUrl(ref), { fetch: publicFetch });
+          const metadata = await getSolidDataset(documentUrl(ref), { fetch: publicFetch });
           await retain(documentUrl(ref));
+          const topic = getThing(metadata, ref);
+          if (topic) refs.push(...getUrlAll(topic, "http://xmlns.com/foaf/0.1/primaryTopic"),
+            ...getUrlAll(topic, `${DCAT}seriesMember`),
+            ...getUrlAll(topic, `${DCAT}distribution`).filter((url) => !getThing(metadata, url)));
         } catch { failures++; }
       }
     } catch {
