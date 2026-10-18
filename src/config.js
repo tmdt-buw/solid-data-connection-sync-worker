@@ -222,6 +222,7 @@ const statisticsEventSources = parseStatisticsEventSources(
 );
 
 export const config = {
+  readOnly: booleanEnv("WORKER_READ_ONLY", false),
   port: integerEnv("PORT", 8080, { min: 1 }),
   dbPath: process.env.WORKER_DB_PATH || "/data/participants.sqlite",
   dbSecret: env("WORKER_DB_SECRET", "SOLID_SYNC_WORKER_DB_SECRET"),
@@ -239,6 +240,9 @@ export const config = {
   ),
   allowedOrigins: listEnv("WORKER_ALLOWED_ORIGINS"),
   publicCache: {
+    registries: process.env.PUBLIC_CACHE_REGISTRIES_JSON !== undefined
+      ? normalizeRegistries(jsonArrayEnv("PUBLIC_CACHE_REGISTRIES_JSON"), { strict: true })
+      : statisticsRegistries,
     enabled: booleanEnv("PUBLIC_CACHE_ENABLED", true),
     monitoringIntervalMs: integerEnv("PUBLIC_CACHE_MONITORING_REFRESH_SECONDS", 3600, { min: 60, max: 86400 }) * 1000,
     catalogIntervalMs: integerEnv("PUBLIC_CACHE_CATALOG_REFRESH_SECONDS", 300, { min: 30, max: 3600 }) * 1000,

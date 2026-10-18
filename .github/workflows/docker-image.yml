@@ -19,4 +19,7 @@ jobs:
           context: .
           file: ./Dockerfile
           push: true
-          tags: son1i/solid-data-connection-sync-worker:latest
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          tags: |
+            son1i/solid-data-connection-sync-worker:latest
+            son1i/solid-data-connection-sync-worker:sha-${{ github.sha }}

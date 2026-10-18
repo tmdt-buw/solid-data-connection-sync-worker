@@ -39,6 +39,12 @@ function checkOrigin(req, res, next) {
 registerSharedEnvironmentalScenarioRoute(app, environmentalScenarioScheduler, config.allowedOrigins);
 registerPublicCacheRoutes(app, publicCacheScheduler, { version, allowedOrigins: config.allowedOrigins });
 app.use(checkOrigin);
+app.use((req, res, next) => {
+  if (config.readOnly && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    return res.status(403).json({ error: 'This preview worker only provides public caches.' });
+  }
+  next();
+});
 
 app.get("/health", (_req, res) => {
   res.json({
@@ -155,9 +161,11 @@ app.delete("/participants", (req, res) => {
 app.listen(config.port, () => {
   console.log(`solid-data-connection-sync-worker listening on ${config.port}`);
   console.log(`sync tick: ${config.syncTickSeconds}s`);
-  scheduler.start();
-  statisticsScheduler.start();
-  environmentalScenarioScheduler.start();
+  if (!config.readOnly) {
+    scheduler.start();
+    statisticsScheduler.start();
+    environmentalScenarioScheduler.start();
+  }
   publicCacheScheduler.start();
 });
 

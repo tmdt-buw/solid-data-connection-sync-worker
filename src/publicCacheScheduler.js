@@ -8,7 +8,7 @@ import { PUBLIC_MONITORING_SOURCES } from "./publicMonitoringSources.js";
 const compress = promisify(gzip);
 
 export class PublicCacheScheduler {
-  constructor({ settings = config.publicCache, registries = config.statistics.registries,
+  constructor({ settings = config.publicCache, registries = config.publicCache.registries,
     sources = PUBLIC_MONITORING_SOURCES, readDocument = fetchPublicDocument, now = Date.now } = {}) {
     this.settings = settings;
     this.registries = registries.slice(0, 16);
@@ -120,9 +120,10 @@ export class PublicCacheScheduler {
     if (this.started || !this.settings.enabled) return;
     this.started = true;
     const loop = async (action, interval) => {
+      const startedAt = this.now();
       try { await action(); } catch { /* Availability is reported through health. */ }
       if (!this.started) return;
-      const timer = setTimeout(() => { this.timers.delete(timer); void loop(action, interval); }, interval);
+      const timer = setTimeout(() => { this.timers.delete(timer); void loop(action, interval); }, Math.max(1000, interval / 2 - (this.now() - startedAt)));
       this.timers.add(timer);
     };
     void loop(() => this.refreshMonitoring(), this.settings.monitoringIntervalMs);
