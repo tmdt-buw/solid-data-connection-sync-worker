@@ -1,3 +1,4 @@
+import { connectionFetch } from "./connectionFetch.js";
 import { config } from "./config.js";
 
 export function getHomeAssistantEndpoint({ endpoint, url, port } = {}) {
@@ -46,7 +47,7 @@ async function fetchHomeAssistantJson(connection, path) {
   );
 
   try {
-    const response = await fetch(`${endpoint}${path}`, {
+    const response = await connectionFetch(`${endpoint}${path}`, {
       method: "GET",
       signal: controller.signal,
       headers: {

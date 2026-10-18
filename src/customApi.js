@@ -1,3 +1,4 @@
+import { connectionFetch } from "./connectionFetch.js";
 import { config } from "./config.js";
 
 const MAX_RESPONSE_CHARS = 500000;
@@ -81,7 +82,7 @@ export async function fetchCustomApi(connection) {
   );
 
   try {
-    const response = await fetch(endpoint, {
+    const response = await connectionFetch(endpoint, {
       method,
       signal: controller.signal,
       headers: buildRequestHeaders(connection),

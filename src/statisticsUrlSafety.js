@@ -43,6 +43,7 @@ const isBlockedIpv6 = (hostname) => {
   const first = firstIpv6Group(normalized);
   // Only globally routable unicast literals (2000::/3) are accepted.
   if ((first & 0xe000) !== 0x2000) return true;
+  if (first === 0x2002 || /^2001:0(?:0{1,3})?:/.test(normalized)) return true;
   const groups = normalized.split(":");
   if (
     Number.parseInt(groups[0] || "0", 16) === 0x2001 &&

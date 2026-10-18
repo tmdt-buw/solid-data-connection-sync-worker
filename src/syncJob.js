@@ -1,6 +1,7 @@
 import { fetchCustomApi } from "./customApi.js";
 import { loadHomeAssistantEntities } from "./homeAssistant.js";
 import {
+  scopedParticipantFetch,
   loadCustomConnections,
   loadHomeAssistantConnections,
   saveCustomApiResponse,
@@ -24,7 +25,8 @@ export async function syncParticipant(participant, authManager, store) {
   });
 
   try {
-    const result = await authManager.withFetch(participant, async (solidFetch) => {
+    const result = await authManager.withFetch(participant, async (serviceFetch) => {
+      const solidFetch = scopedParticipantFetch(participant.webId, serviceFetch);
       let homeAssistantConnections;
       let customConnections;
       try {

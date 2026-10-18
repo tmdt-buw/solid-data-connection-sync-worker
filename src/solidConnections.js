@@ -254,8 +254,13 @@ function normalizeCustomStorageDocumentUrl(webId, storageDocumentUrl, id) {
   const fallback = getCustomResponseDocumentUrl(webId, id);
   const value = String(storageDocumentUrl || "").trim();
   if (!value) return fallback;
-  if (isAbsoluteUrl(value)) return value;
-  return `${getPodRoot(webId)}${value.replace(/^\/+/, "")}`;
+  if (isAbsoluteUrl(value)) {
+    if (!isStatisticsUrlWithinBase(value, getPodRoot(webId))) throw new Error("Storage must stay within the participant Pod.");
+    return value;
+  }
+  const target = new URL(value.replace(/^\/+/, ""), getPodRoot(webId)).href;
+  if (!isStatisticsUrlWithinBase(target, getPodRoot(webId))) throw new Error("Storage must stay within the participant Pod.");
+  return target;
 }
 
 function normalizeStorageDocumentUrl(
@@ -270,8 +275,13 @@ function normalizeStorageDocumentUrl(
       : getHomeAssistantEntitiesDocumentUrl(webId, id);
   const value = String(storageDocumentUrl || "").trim();
   if (!value) return fallback;
-  if (isAbsoluteUrl(value)) return value;
-  return `${getPodRoot(webId)}${value.replace(/^\/+/, "")}`;
+  if (isAbsoluteUrl(value)) {
+    if (!isStatisticsUrlWithinBase(value, getPodRoot(webId))) throw new Error("Storage must stay within the participant Pod.");
+    return value;
+  }
+  const target = new URL(value.replace(/^\/+/, ""), getPodRoot(webId)).href;
+  if (!isStatisticsUrlWithinBase(target, getPodRoot(webId))) throw new Error("Storage must stay within the participant Pod.");
+  return target;
 }
 
 async function ensureContainerAtUrl(containerUrl, fetch) {
@@ -437,7 +447,7 @@ export async function loadCustomConnections(webId, fetch) {
   }
 
   const resourceUrls = getContainedResourceUrlAll(containerDataset).filter(
-    (url) => !url.endsWith("/") && isCustomConnectionDocumentUrl(url)
+    (url) => isStatisticsUrlWithinBase(url, containerUrl) && !url.endsWith("/") && isCustomConnectionDocumentUrl(url)
   );
   const connections = [];
 
@@ -950,5 +960,15 @@ export async function listRegistryMembers(
     revision: createHash("sha256")
       .update(orderedResourceUrls.join("\n"))
       .digest("hex"),
+  };
+}
+
+export function scopedParticipantFetch(webId, fetch) {
+  const root = getPodRoot(webId);
+  return (input, init = {}) => {
+    const url = typeof input === "string" ? input : input.url || String(input);
+    if (!isStatisticsUrlWithinBase(url, root, { allowBase: true }))
+      throw new Error("Synchronization cannot access another Pod.");
+    return fetch(input, { ...init, redirect: "error" });
   };
 }

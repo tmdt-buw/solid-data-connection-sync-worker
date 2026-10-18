@@ -1,3 +1,5 @@
+import { StatisticsFleet } from "./statisticsFleet.js";
+import { createParticipantAuthorization } from "./participantAuthorization.js";
 import express from "express";
 import { readFileSync } from "node:fs";
 import { PublicCacheScheduler } from "./publicCacheScheduler.js";
@@ -7,7 +9,6 @@ import { WorkerDatabase } from "./db.js";
 import { SolidAuthManager } from "./solidAuth.js";
 import { SyncScheduler } from "./scheduler.js";
 import {
-  StatisticsScheduler,
   publicStatisticsHealth,
 } from "./statisticsScheduler.js";
 import { EnvironmentalScenarioScheduler } from "./environmentalScenarioScheduler.js";
@@ -16,7 +17,7 @@ import { environmentalScenarioResponse, registerSharedEnvironmentalScenarioRoute
 const store = new WorkerDatabase();
 const authManager = new SolidAuthManager();
 const scheduler = new SyncScheduler({ store, authManager });
-const statisticsScheduler = new StatisticsScheduler({ authManager });
+const statisticsScheduler = new StatisticsFleet({ authManager });
 const environmentalScenarioScheduler = new EnvironmentalScenarioScheduler({
   store,
   authManager,
@@ -81,8 +82,11 @@ app.get("/statistics/health", (_req, res) => {
     service: "solid-dataspace-statistics",
     refreshIntervalMinutes: config.statistics.refreshIntervalMinutes,
     ...publicStatisticsHealth(statisticsScheduler.getHealth()),
+    policy: statisticsScheduler.getPolicyHealth(),
   });
 });
+
+app.use("/participants", createParticipantAuthorization());
 
 app.post("/participants", (req, res) => {
   const webId = String(req.body?.webId || "").trim();
