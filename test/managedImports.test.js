@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { mergeHistory, targetUrl, writeImportResource } from '../src/importStorage.js';
-import { nextRun, validateImport, ImportStore } from '../src/managedImports.js';
+import { nextRun, validateImport, ImportStore, ManagedImports } from '../src/managedImports.js';
 const owner = 'https://pod.example/alice/profile/card#me';
 const row = {
   id: 'udsp',
@@ -154,4 +154,23 @@ test('invalid existing JSON and missing ETag never get overwritten', async () =>
     }, '/tmp/no-backup-needed'));
   }
   assert.equal(writes, 0);
+});
+
+test('each import closes its Solid session after success and failure', async () => {
+  process.env.WORKER_DB_SECRET = 'fixture-key-'.repeat(6);
+  for (const fail of [false, true]) {
+    const store = new ImportStore(':memory:');
+    let loggedOut = 0;
+    store.seed({...row, activated: true}, {clientId:'fixture',clientSecret:'fixture',issuer:'https://pod.example'});
+    const supervisor = new ManagedImports({store,
+      sessionFactory: () => ({info:{webId:owner},login:async()=>{},fetch:async()=>{},logout:async()=>{loggedOut++;}}),
+      runner: async () => {if(fail)throw Error('Source returned HTTP 503.');return {files:1,changed:0,added:0};}
+    });
+    try {
+      const result = await supervisor.run(row.id, owner, {allowPaused:true});
+      assert.equal(result.status, fail?'failed':'success');
+      assert.equal(loggedOut, 1);
+      assert.equal(store.get(row.id).leaseUntil, 0);
+    } finally { store.close(); }
+  }
 });

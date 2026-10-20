@@ -122,10 +122,12 @@ export class ImportStore {
 export class ManagedImports {
   constructor({
     store = new ImportStore(),
-    runner = runImport
+    runner = runImport,
+    sessionFactory = () => new Session()
   } = {}) {
     this.store = store;
     this.runner = runner;
+    this.sessionFactory = sessionFactory;
     this.running = null;
     this.timer = null;
     this.stopping = false;
@@ -167,11 +169,11 @@ export class ManagedImports {
       lastError: ''
     });
     this.store.db.prepare('INSERT INTO import_runs VALUES(?,?,?,?,?,?)').run(runId, row.id, startedAt, null, 'running', '{}');
-    let state;
+    let state, session;
     const deadline = setTimeout(() => this.controller.abort(), 20 * 60 * 1000);
     try {
       const credentials = JSON.parse(openConnectionSecret(row.credentials, row.ownerWebId, 'import-' + row.id));
-      const session = new Session();
+      session = this.sessionFactory();
       await session.login({
         oidcIssuer: credentials.issuer,
         clientId: credentials.clientId,
@@ -205,6 +207,9 @@ export class ManagedImports {
       };
     } finally {
       clearTimeout(deadline);
+      // Each import owns a short-lived login. Logout clears the SDK expiry
+      // timer so scheduled runs do not accumulate sessions or hang the CLI.
+      if (session) await session.logout().catch(() => {});
       this.store.db.prepare('UPDATE imports SET lease_until=0 WHERE id=?').run(row.id);
     }
     this.store.state(row.id, state);
