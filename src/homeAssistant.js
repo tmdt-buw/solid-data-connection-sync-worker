@@ -37,6 +37,7 @@ export function getHomeAssistantEndpoint({ endpoint, url, port } = {}) {
 
 async function fetchHomeAssistantJson(connection, path) {
   const endpoint = getHomeAssistantEndpoint(connection);
+  if (new URL(endpoint).protocol !== "https:" && !JSON.parse(process.env.WORKER_ALLOWED_INTERNAL_ORIGINS || "[]").includes(new URL(endpoint).origin)) throw new Error("Authenticated sources require HTTPS.");
   const accessToken = String(connection?.accessToken || "").trim();
   if (!accessToken) throw new Error("Home Assistant access token is required.");
 

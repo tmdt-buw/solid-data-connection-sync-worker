@@ -1,3 +1,6 @@
+import { StreamStore } from './streamStore.js';
+import { StreamSupervisor } from './streamSupervisor.js';
+import { registerConnectionRoutes } from "./connectionApi.js";
 import { StatisticsFleet } from "./statisticsFleet.js";
 import { createParticipantAuthorization } from "./participantAuthorization.js";
 import express from "express";
@@ -17,6 +20,8 @@ import { environmentalScenarioResponse, registerSharedEnvironmentalScenarioRoute
 const store = new WorkerDatabase();
 const authManager = new SolidAuthManager();
 const scheduler = new SyncScheduler({ store, authManager });
+const streamStore = new StreamStore();
+const streams = new StreamSupervisor({ participants: store, authManager, store: streamStore });
 const statisticsScheduler = new StatisticsFleet({ authManager });
 const environmentalScenarioScheduler = new EnvironmentalScenarioScheduler({
   store,
@@ -55,6 +60,7 @@ app.get("/health", (_req, res) => {
     publicCache: publicCacheScheduler.getHealth(),
     syncIntervalMinutes,
     authMode: config.authMode,
+    dataConnection: { rest: true, originalFiles: true, streaming: true, streamIntervalSeconds: config.syncTickSeconds, encryptedCredentials: true, namespace: config.connectionNamespace || "production" },
     workerWebId: config.workerWebId,
     environmentalScenario: {
       enabled: config.environmentalScenario.enabled,
@@ -87,6 +93,7 @@ app.get("/statistics/health", (_req, res) => {
 });
 
 app.use("/participants", createParticipantAuthorization());
+registerConnectionRoutes(app);
 
 app.post("/participants", (req, res) => {
   const webId = String(req.body?.webId || "").trim();
@@ -109,7 +116,8 @@ app.post("/participants", (req, res) => {
   if (existingTimer) clearTimeout(existingTimer);
   const timer = setTimeout(() => {
     registrationSyncTimers.delete(participant.webId);
-    scheduler.runOne(participant.webId).catch((error) => {
+    streams.reconcileOne(participant.webId).catch(() => {});
+    if (req.body?.streamsOnly !== true) scheduler.runOne(participant.webId).catch((error) => {
       console.error(
         `Registration sync failed for ${participant.webId}:`,
         error
@@ -139,6 +147,8 @@ app.get("/participants/status", (req, res) => {
     enabled: participant.enabled,
     syncIntervalMinutes,
     status: store.getState(webId),
+    streams: streams.status(webId),
+    syncIntervalSeconds: config.syncTickSeconds,
   });
 });
 
@@ -147,18 +157,20 @@ app.post("/participants/sync", async (req, res) => {
   if (!webId) return res.status(400).json({ error: "webId is required." });
 
   try {
-    const status = await scheduler.runOne(webId);
+    await streams.reconcileOne(webId);
+    const status = req.body?.streamsOnly === true ? store.getState(webId) : await scheduler.runOne(webId);
     return res.json({ ok: true, webId, status });
   } catch (error) {
     return res.status(400).json({ error: error?.message || String(error) });
   }
 });
 
-app.delete("/participants", (req, res) => {
+app.delete("/participants", async (req, res) => {
   const webId = String(req.body?.webId || req.query.webId || "").trim();
   if (!webId) return res.status(400).json({ error: "webId is required." });
 
   store.setParticipantEnabled(webId, false);
+  await streams.stopParticipant(webId);
   return res.json({ ok: true, webId, enabled: false });
 });
 
@@ -167,16 +179,20 @@ app.listen(config.port, () => {
   console.log(`sync tick: ${config.syncTickSeconds}s`);
   if (!config.readOnly) {
     scheduler.start();
+    streams.start();
     statisticsScheduler.start();
     environmentalScenarioScheduler.start();
   }
   publicCacheScheduler.start();
 });
 
-process.on("SIGTERM", () => {
-  scheduler.stop();
-  statisticsScheduler.stop();
-  environmentalScenarioScheduler.stop();
-  publicCacheScheduler.stop();
+let shuttingDown=false;
+async function shutdown(){
+  if(shuttingDown)return;shuttingDown=true;
+  scheduler.stop();statisticsScheduler.stop();environmentalScenarioScheduler.stop();publicCacheScheduler.stop();
+  for(const timer of registrationSyncTimers.values())clearTimeout(timer);
+  await Promise.race([streams.stop(),new Promise(resolve=>setTimeout(resolve,7000))]);
   process.exit(0);
-});
+}
+process.on('SIGTERM',shutdown);
+process.on('SIGINT',shutdown);

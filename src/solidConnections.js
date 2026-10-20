@@ -1,3 +1,6 @@
+import { appendHistory } from "./connectionHistory.js";
+import { saveOriginalPayloads } from "./connectionPayloads.js";
+import { config } from "./config.js";
 import {
   addStringNoLocale,
   addUrl,
@@ -110,7 +113,7 @@ const normalizeDataModel = (value) => {
 };
 
 export const getConnectionsContainerUrl = (webId) =>
-  webId ? `${getPodRoot(webId)}connections/` : "";
+  webId ? `${getPodRoot(webId)}connections/${config.connectionNamespace ? config.connectionNamespace + "/" : ""}` : "";
 
 const slugifyConnectionId = (value) =>
   String(value || "homeassistant")
@@ -233,7 +236,7 @@ const normalizeHttpMethod = (value) => {
 
 const normalizeAuthType = (value) => {
   const authType = String(value || "none").trim().toLowerCase();
-  return ["none", "bearer", "api-key"].includes(authType) ? authType : "none";
+  return ["none", "bearer", "api-key", "basic"].includes(authType) ? authType : "none";
 };
 
 const normalizeHeadersJson = (value) => {
@@ -330,6 +333,7 @@ const homeAssistantConnectionFromThing = (connectionThing, webId, documentUrl) =
     ),
     selectedEntities:
       getStringNoLocaleAll(connectionThing, SDM_SELECTED_ENTITY) || [],
+    options: normalizeHeadersJson(getStringNoLocale(connectionThing, `${SDM_NS}connectionOptionsJson`) || ""),
     documentUrl,
   };
 };
@@ -369,7 +373,7 @@ export async function loadHomeAssistantConnections(webId, fetch) {
       const connection = homeAssistantConnectionFromThing(thing, webId, resourceUrl);
       if (connection) connections.push(connection);
     } catch {
-      // Ignore malformed Home Assistant connection documents.
+      connections.push({ id: getHomeAssistantConnectionIdFromDocumentUrl(resourceUrl), name: "Home Assistant", selectedEntities: ["invalid"], loadError: "Connection settings could not be loaded or decrypted. Open the connection and save its credential again." });
     }
   }
 
@@ -431,6 +435,7 @@ const customConnectionFromThing = (connectionThing, webId, documentUrl) => {
       getStringNoLocale(connectionThing, SDM_CONNECTION_HEADERS) || ""
     ),
     storageDocumentUrl,
+    options: normalizeHeadersJson(getStringNoLocale(connectionThing, `${SDM_NS}connectionOptionsJson`) || ""),
     documentUrl,
   };
 };
@@ -550,8 +555,6 @@ async function saveHomeAssistantSolidSyncJson(
   entities,
   observedAt
 ) {
-  const existing = await loadSolidSyncJsonDocument(documentUrl, fetch);
-  const entries = extractSolidSyncEntries(existing);
   const usedKeys = new Set();
   const measurements = {};
 
@@ -566,19 +569,11 @@ async function saveHomeAssistantSolidSyncJson(
     };
   });
 
-  if (Object.keys(measurements).length > 0) {
-    entries.push({
-      captured_at: observedAt.toISOString(),
-      measurements,
-    });
-  }
-
-  await putSolidSyncJsonDocument(documentUrl, fetch, {
+  await appendHistory(fetch, documentUrl, {
     profile: "Home Assistant Entities",
     resource_path: getResourcePathForDocument(webId, documentUrl),
     updated_at: observedAt.toISOString(),
-    entries,
-  });
+  }, { captured_at: observedAt.toISOString(), measurements });
 }
 
 export async function saveCustomApiResponse(
@@ -595,33 +590,21 @@ export async function saveCustomApiResponse(
   );
   await ensureContainerAtUrl(getContainerUrlForDocument(documentUrl), fetch);
 
-  const existing = await loadSolidSyncJsonDocument(documentUrl, fetch);
-  const entries = extractCustomApiEntries(existing);
-  entries.push({
-    captured_at: observedAt.toISOString(),
-    endpoint: response.endpoint,
-    final_url: response.finalUrl,
-    method: response.method,
-    status: response.status,
-    status_text: response.statusText,
-    content_type: response.contentType,
-    headers: response.headers,
-    body_type: response.bodyType,
-    body: response.body,
-    truncated: Boolean(response.truncated),
-  });
-
-  await putSolidSyncJsonDocument(documentUrl, fetch, {
+  const resources = response.storageMode === "original"
+    ? await saveOriginalPayloads(fetch, documentUrl, response.rawPages)
+    : null;
+  await appendHistory(fetch, documentUrl, {
     profile: "Custom API Response",
     resource_path: getResourcePathForDocument(webId, documentUrl),
-    connection: {
-      id: connection?.id || "",
-      name: connection?.name || "",
-      endpoint: connection?.endpoint || connection?.url || "",
-      method: connection?.method || "GET",
-    },
+    connection: { id: connection?.id || "", name: connection?.name || "", method: connection?.method || "GET" },
     updated_at: observedAt.toISOString(),
-    entries,
+  }, {
+    captured_at: observedAt.toISOString(), endpoint: response.endpoint,
+    method: response.method, status: response.status, content_type: response.contentType,
+    headers: response.headers,
+    body_type: resources ? "original-files" : response.bodyType,
+    body: resources ? { resources } : response.body,
+    pages: response.pages || 1, truncated: false,
   });
 
   return { documentUrl, count: 1, observedAt };
@@ -964,7 +947,7 @@ export async function listRegistryMembers(
 }
 
 export function scopedParticipantFetch(webId, fetch) {
-  const root = getPodRoot(webId);
+  const root = config.connectionNamespace ? getConnectionsContainerUrl(webId) : getPodRoot(webId);
   return (input, init = {}) => {
     const url = typeof input === "string" ? input : input.url || String(input);
     if (!isStatisticsUrlWithinBase(url, root, { allowBase: true }))

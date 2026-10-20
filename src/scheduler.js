@@ -7,6 +7,7 @@ export class SyncScheduler {
     this.authManager = authManager;
     this.timer = null;
     this.running = false;
+    this.inFlight = new Map();
   }
 
   start() {
@@ -51,6 +52,9 @@ export class SyncScheduler {
       throw new Error("Participant is not registered or disabled.");
     }
 
-    return syncParticipant(participant, this.authManager, this.store);
+    if (this.inFlight.has(webId)) return this.inFlight.get(webId);
+    const job = syncParticipant(participant, this.authManager, this.store).finally(() => this.inFlight.delete(webId));
+    this.inFlight.set(webId, job);
+    return job;
   }
 }

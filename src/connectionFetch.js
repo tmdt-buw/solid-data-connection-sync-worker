@@ -19,7 +19,7 @@ export function connectionTarget(value, internalOrigins = []) {
 // This transport pins the checked DNS addresses at connection time. Redirects
 // are rejected, including redirects from a public host into a private network.
 export function connectionFetch(value, { method = "GET", headers = {}, signal, body,
-  timeoutMs = 15000, maxBytes = 1024 * 1024,
+  timeoutMs = 15000, maxBytes = 1024 * 1024, redirect = "error",
   internalOrigins = JSON.parse(process.env.WORKER_ALLOWED_INTERNAL_ORIGINS || "[]"),
   requestImpl } = {}) {
   const { url, internal } = connectionTarget(value, internalOrigins);
@@ -33,7 +33,7 @@ export function connectionFetch(value, { method = "GET", headers = {}, signal, b
     const req = request(url, { method, headers: Object.fromEntries(clean),
       signal, agent: false, ...(internal ? {} : { lookup: publicLookup }) }, res => {
       const status = res.statusCode || 502;
-      if (status >= 300 && status < 400) {
+      if (status >= 300 && status < 400 && redirect !== "manual") {
         res.destroy(); reject(new Error("Connection redirects are not allowed. Configure the final URL.")); return;
       }
       let size = 0; const chunks = [];

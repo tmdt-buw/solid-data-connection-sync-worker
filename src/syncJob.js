@@ -1,3 +1,4 @@
+import { isStreamConnection } from './streamOptions.js';
 import { fetchCustomApi } from "./customApi.js";
 import { loadHomeAssistantEntities } from "./homeAssistant.js";
 import {
@@ -39,12 +40,15 @@ export async function syncParticipant(participant, authManager, store) {
         throw error;
       }
 
+      customConnections = customConnections.filter(connection => !isStreamConnection(connection));
       const hasHomeAssistantConnections = homeAssistantConnections?.length > 0;
       const hasCustomConnections = customConnections?.length > 0;
       if (!hasHomeAssistantConnections && !hasCustomConnections) {
         return { skipped: "no-connection" };
       }
 
+      homeAssistantConnections = homeAssistantConnections.filter(c => c.options?.enabled !== false);
+      customConnections = customConnections.filter(c => c.options?.enabled !== false);
       const activeHomeAssistantConnections = homeAssistantConnections.filter(
         (connection) => connection.selectedEntities?.length
       );
@@ -58,6 +62,7 @@ export async function syncParticipant(participant, authManager, store) {
 
       for (const connection of activeHomeAssistantConnections) {
         try {
+          if (connection.loadError) throw new Error(connection.loadError);
           const allEntities = await loadHomeAssistantEntities(connection);
           const selected = new Set(connection.selectedEntities);
           const selectedEntities = allEntities.filter((entity) =>
@@ -94,6 +99,7 @@ export async function syncParticipant(participant, authManager, store) {
 
       for (const connection of customConnections) {
         try {
+          if (connection.loadError) throw new Error(connection.loadError);
           const response = await fetchCustomApi(connection);
           const result = await saveCustomApiResponse(
             participant.webId,

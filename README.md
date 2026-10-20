@@ -504,3 +504,123 @@ keeps its 32 MiB limit. Corrupt gzip is rejected and is not cached.
 Deploy this worker and the updated Environmental Monitoring reader before Solid Sync
 0.6.0. Monitoring prefers gzip and falls back to legacy JSON only while gzip returns
 404. Run `node --test test/publicCache.test.js test/publicDocumentDecode.test.js`.
+
+## REST Data Connections
+
+Data Connection is format-independent for HTTP(S) data retrieval. GET and explicitly
+confirmed read-only POST requests accept arbitrary response media types: JSON,
+CSV, XML, RDF, plain text, PDF, archives, spreadsheets and unknown binary formats.
+POST bodies have a configurable `requestContentType` and `requestEncoding`
+(`text` for UTF-8 or `base64` for arbitrary bytes); decoded bodies are limited to
+64 KiB. JSON validation applies only to a JSON request Content-Type. XML is not
+parsed and external XML entities are never resolved. There is no multipart file
+picker; callers may supply their own encoded request body and boundary.
+
+Authentication supports None, Bearer, API-key headers and Basic authentication.
+`connectionOptionsJson` also stores `username`, `enabled`, `readOnlyPost`,
+`timeoutSeconds` (1–60), `responseMode` (`auto`, `json`, `text`, `binary`),
+`storageMode` (`original` or `history`), `maxResponseMiB`, `followRedirects`,
+`responsePath` (optional JSON Pointer in history mode), `pagination` (`none`,
+`json`, `link`), `nextPagePath` (JSON next-page URL or null), and `maxPages` (1–20).
+Missing storage settings retain the legacy JSON history; newly created Manager
+connections default to original files. Charset-aware text decoding affects only
+preview/history, never the saved original bytes. For incorrectly declared media
+or charset, binary mode preserves the original without parsing it.
+
+Original mode stores immutable response files alongside the JSON index. The index
+records each source media type, byte count, SHA-256 and file URL. Files are stored
+as octet-stream downloads to avoid Pod-side RDF transformation or active HTML;
+the source media type remains in the index. Duplicate responses reuse the same
+file after verifying its bytes. All pages must finish successfully before any
+response is stored. If writing the index fails, already stored immutable files
+are retained for recovery; existing data is never deleted. Each page remains a
+separate original file. History mode retains the earlier JSON envelope and field
+selection; it rejects binary payloads. Original mode permits 1–32 MiB per complete
+retrieval (default 8); history permits 1–2 MiB (default 2). These limits apply to
+both transferred and HTTP-decoded bytes. `Content-Encoding` is decoded by the
+transport; downloadable gzip/ZIP representations themselves remain intact.
+
+Pagination stays on the original origin and supports JSON next-page fields or
+HTTP Link headers with `rel="next"`. Limits/loops fail without partial history.
+Optional redirects are limited to five hops, validate each destination, forbid
+HTTPS downgrades and never forward credentials/custom headers or POST bodies to
+another origin (303 may switch to GET). Private networks remain blocked unless
+an internal origin is explicitly allowed by the operator. Redirects default off
+for old connections and on for newly created Manager connections.
+
+POST collection must not change source data. OAuth authorization-code/refresh
+flows, provider-specific signatures, bidirectional protocols and automatic
+semantic transformations require additional adapters. This connector does not
+claim to support every authentication protocol or every service's pagination.
+
+Authenticated `/participants/preview` tests a request without writing Pod data.
+`/participants/seal` seals credentials with AES-256-GCM and binds them to the
+verified WebID and connection identifier. A stable `WORKER_DB_SECRET` of at least
+32 characters is required. Back up that key with the deployment secrets; losing
+it requires re-entering credentials. The browser cannot decrypt sealed credentials.
+Legacy demo-XOR values (with and without prefix) remain readable and are upgraded
+when the connection is saved. No new personal Solid account credential is needed:
+new connection setup delegates folder access to the worker service WebID.
+
+Current JSON histories contain at most 500 entries and approximately 2 MiB.
+Older entries are preserved in immutable archive files; there is no automatic
+history deletion. Every update uses the Pod resource ETag. A truncated history of
+the known format is backed up byte-for-byte before complete entries are recovered.
+Ambiguous corruption, unavailable backups or concurrent modifications prevent an
+update. Removing a connection in the Manager removes only its configuration.
+
+The Test deployment sets `WORKER_CONNECTION_NAMESPACE=test`, uses its own database
+and encryption key, and reads/writes only `connections/test/` in each participant
+Pod. Its statistics and activity-donation schedulers stay disabled. Production
+leaves the namespace empty for backward compatibility with `connections/`.
+The Manager's `test` profile must enable `public.syncWorker.enabled`. Restart the
+Test access gateway after deploying its new authenticated preview/seal routes.
+No catalog dataset is published automatically; use the catalog's validated
+publication flow to register a collected file and its representation description.
+
+
+## Continuous HTTP streams
+
+Only connections explicitly configured with `options.mode: "stream"` use this
+collector. Missing/`periodic` mode retains the existing polling behavior. Choose
+`streamFormat`: `sse`, `ndjson`, `json-seq` (RFC 7464), or `raw`. SSE uses GET and
+requires `text/event-stream`; the other formats also support confirmed read-only
+POST, including the existing authentication, request body and redirect options.
+This is HTTP response streaming, not WebSocket, MQTT or a video player.
+
+`streamIntervalSeconds: 0` (default) inherits `WORKER_SYNC_TICK_SECONDS`, the actual
+worker interval configured in the Admin Area. An explicit value from 10 to 86400
+seconds overrides it. The interval closes storage sections while keeping the HTTP
+connection open. `streamSegmentMiB` (1–8, default 1) also closes a section when full;
+structured records remain whole (maximum 1 MiB per record). Empty intervals create
+no files. A transport read is never treated as an SSE/NDJSON/JSON-sequence record.
+Raw streams preserve arbitrary bytes without assuming record boundaries.
+
+Sections are immutable original files; their MIME type, bytes, event count and
+capture times are recorded in `<storageDocumentUrl>.stream.json`. This separate
+index protects previous polling histories, including when a connection is
+explicitly switched to streaming. Existing files are never removed when pausing
+or deleting a connection. Only an enabled connection is collected. Settings are
+reconciled every 30 seconds and immediately after a Manager save/delete request.
+
+Complete received frames enter an encrypted, durable SQLite outbox
+`connection-streams.sqlite` alongside the worker database. Back up that file and
+its WAL consistently with `WORKER_DB_SECRET`; the key must be at least 32 characters.
+A pending section is retried before reception resumes; its SSE cursor advances
+only after the Pod index is written. Retrying the same section is idempotent.
+SSE reconnect uses `Last-Event-ID` when supplied by the source. Replay and duplicate
+handling ultimately depend on the source; this is not an exactly-once guarantee.
+NDJSON, JSON-sequences and raw streams have no generic replay cursor. Interruptions
+or discarded incomplete records set a visible possible-gap indication.
+
+Limits: 4 concurrent streams per WebID, 16 per worker, 32 MiB decoded data/minute
+per stream, 64 MiB pending payload across the worker. These bounds protect the
+shared server; reaching them interrupts/suspends reception and can cause a source
+gap. `streamIdleSeconds` is 15–3600 (default 300); `timeoutSeconds` bounds connection
+setup only. Reconnection backs off to 60 seconds. SSE HTTP 204 ends the subscription
+until configuration changes. Stream preview is limited to 5 seconds, 64 KiB or
+five complete events and never writes Pod data. Binary preview is hexadecimal.
+
+Test namespace isolation, verified Solid login, Pod URL confinement, SSRF/DNS
+checks and credential sealing also apply to streams. No existing connection or
+catalog entry is migrated when deploying this feature.

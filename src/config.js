@@ -223,6 +223,7 @@ const statisticsEventSources = parseStatisticsEventSources(
 
 export const config = {
   readOnly: booleanEnv("WORKER_READ_ONLY", false),
+  connectionNamespace: /^[a-z0-9-]{1,32}$/.test(process.env.WORKER_CONNECTION_NAMESPACE || "") ? process.env.WORKER_CONNECTION_NAMESPACE : "",
   port: integerEnv("PORT", 8080, { min: 1 }),
   dbPath: process.env.WORKER_DB_PATH || "/data/participants.sqlite",
   dbSecret: env("WORKER_DB_SECRET", "SOLID_SYNC_WORKER_DB_SECRET"),
