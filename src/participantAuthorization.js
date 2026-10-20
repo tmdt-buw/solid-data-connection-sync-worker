@@ -26,6 +26,7 @@ export function createParticipantAuthorization({ keyFile = process.env.WORKER_AC
       if (typeof supplied !== "string" || supplied !== claim.webId)
         return res.status(403).json({ error: "Only your own WebID can be managed." });
       req.authenticatedWebId = claim.webId;
+      req.isProfileAdmin = claim.isProfileAdmin === true;
       next();
     } catch {
       return res.status(401).json({ error: "A verified Solid login is required." });
