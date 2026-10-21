@@ -6,6 +6,7 @@ import {
   loadCustomConnections,
   loadHomeAssistantConnections,
   saveCustomApiResponse,
+  customObservationWindow,
   saveHomeAssistantEntitySnapshots,
 } from "./solidConnections.js";
 
@@ -100,7 +101,8 @@ export async function syncParticipant(participant, authManager, store) {
       for (const connection of customConnections) {
         try {
           if (connection.loadError) throw new Error(connection.loadError);
-          const response = await fetchCustomApi(connection);
+          const window = connection.options?.storageMode === "observations" ? await customObservationWindow(participant.webId, solidFetch, connection) : null;
+          const response = await fetchCustomApi(connection, { window });
           const result = await saveCustomApiResponse(
             participant.webId,
             solidFetch,

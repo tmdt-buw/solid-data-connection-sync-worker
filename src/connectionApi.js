@@ -1,3 +1,4 @@
+import { OBSERVATION_ERRORS } from './observationCore.js';
 import { isStreamConnection } from './streamOptions.js';
 import { previewStream } from './streamPreview.js';
 import { sealConnectionSecret } from "./connectionSecrets.js";
@@ -90,7 +91,8 @@ export function registerConnectionRoutes(app) {
           binary,
           files: result.rawPages.map(page => ({ contentType: page.contentType, bytes: page.bytes.length })),
           preview: preview.slice(0, 12000),
-          previewTruncated: preview.length > 12000
+          previewTruncated: preview.length > 12000,
+          ...(result.window ? { window: result.window } : {})
         });
       }
     } catch (error) {
@@ -98,7 +100,7 @@ export function registerConnectionRoutes(app) {
       // return those values or persist them in application logs.
       const message = error?.message || "";
       const streamSafe = /^(Unsupported stream format\.|Stream (storage interval|segments|idle timeout) must be .*|SSE streams use GET\.|SSE requires text\/event-stream\.|Stream source returned HTTP \d+\.|Invalid NDJSON stream record\.|Invalid or incomplete JSON sequence record\.|Stream record exceeds 1 MiB\.)$/.test(message);
-      const safe = streamSafe || /^(Source returned HTTP \d+\.|Source request timed out\.|The source returned invalid JSON\.|The configured response path was not found\.|Pagination .*|More pages .*|Combined API .*|Use a JSON Pointer .*|Automatic data collection .*|Confirm that .*|The request body .*|Request body .*|Page limit .*|Timeout .*|Connection secret cannot .*|Authenticated sources require HTTPS\.|Home Assistant rejected the access token\.|Enter a valid request Content-Type\.|Unsupported request encoding\.|Unsupported response or storage setting\.|Field selection requires JSON history storage\.|JSON pagination requires a next-page path\.|JSON paths require a JSON response\.|Response limit .*|The response cannot be decoded .*|Binary responses require original-file storage\.|Connection redirect.*|Connection response exceeds .*)$/.test(message);
+      const safe = OBSERVATION_ERRORS.includes(message) || streamSafe || /^(Source returned HTTP \d+\.|Source request timed out\.|The source returned invalid JSON\.|The configured response path was not found\.|Pagination .*|More pages .*|Combined API .*|Use a JSON Pointer .*|Automatic data collection .*|Confirm that .*|The request body .*|Request body .*|Page limit .*|Timeout .*|Connection secret cannot .*|Authenticated sources require HTTPS\.|Home Assistant rejected the access token\.|Enter a valid request Content-Type\.|Unsupported request encoding\.|Unsupported response or storage setting\.|Field selection requires JSON history storage\.|JSON pagination requires a next-page path\.|JSON paths require a JSON response\.|Response limit .*|The response cannot be decoded .*|Binary responses require original-file storage\.|Connection redirect.*|Connection response exceeds .*)$/.test(message);
       res.status(400).json({
         error: safe ? message : "Connection test failed. Check the final HTTPS URL, credential, network access and response size."
       });

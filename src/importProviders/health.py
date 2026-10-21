@@ -44,6 +44,8 @@ DWD_DAILY_RADIUS_KM = 20.0
 
 DWD_MAX_DAILY_STATIONS = 5
 
+DWD_CITY = "Wuppertal"
+
 def now_utc() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
@@ -275,7 +277,9 @@ PEGEL_PROVIDER = "pegelonline"
 
 PEGEL_API_BASE = "https://www.pegelonline.wsv.de/webservices/rest-api/v2"
 
-def haversine_km(lat: float, lon: float, center_lat: float = WUPPERTAL_LAT, center_lon: float = WUPPERTAL_LON) -> float:
+def haversine_km(lat: float, lon: float, center_lat: float | None = None, center_lon: float | None = None) -> float:
+    center_lat = WUPPERTAL_LAT if center_lat is None else center_lat
+    center_lon = WUPPERTAL_LON if center_lon is None else center_lon
     dlat = math.radians(lat - center_lat)
     dlon = math.radians(lon - center_lon)
     a = (
@@ -536,7 +540,7 @@ def select_dwd_daily_stations(args: argparse.Namespace) -> list[dict[str, Any]]:
     for station in load_dwd_daily_stations(args):
         distance = haversine_km(station["lat"], station["lon"])
         station["distance_km"] = round(distance, 3)
-        keep = distance <= DWD_DAILY_RADIUS_KM or "Wuppertal" in station["name"]
+        keep = distance <= DWD_DAILY_RADIUS_KM or bool(DWD_CITY) and DWD_CITY in station["name"]
         if keep and dwd_station_is_recent(station):
             selected.append(station)
     selected.sort(key=lambda item: (item["distance_km"], item["station_id"]))

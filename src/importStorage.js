@@ -3,6 +3,39 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 const MAX = 128 * 1024 * 1024;
 export const hash = value => createHash('sha256').update(value).digest('hex');
+export async function ensureImportBase(fetcher, base, ownerWebId, signal) {
+  const owner = new URL(ownerWebId),
+    root = owner.origin + owner.pathname.split('/profile/')[0] + '/';
+  if (!base.startsWith(root) || !base.endsWith('/')) throw Error('Invalid import target.');
+  const call = (url, init = {}) => fetcher(url, {
+    ...init,
+    redirect: 'error',
+    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(20000)]) : AbortSignal.timeout(20000)
+  });
+  const missing = [];
+  let current = base;
+  while (true) {
+    const response = await call(current, {
+      method: 'HEAD'
+    });
+    if (response.ok) break;
+    if (response.status !== 404 || current === root) throw Error('Pod container is not accessible.');
+    missing.push(current);
+    current = new URL('../', current).href;
+    if (!current.startsWith(root)) throw Error('Invalid import target.');
+  }
+  for (const container of missing.reverse()) {
+    const response = await call(container, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'text/turtle',
+        'If-None-Match': '*'
+      },
+      body: ''
+    });
+    if (!response.ok && response.status !== 412) throw Error(`Pod container creation returned HTTP ${response.status}.`);
+  }
+}
 export function targetUrl(base, relative) {
   const root = new URL(base);
   if (root.protocol !== 'https:' || root.username || root.password || root.search || root.hash || !root.pathname.endsWith('/')) throw Error('Invalid import target.');
@@ -77,9 +110,10 @@ export async function writeImportResource(fetcher, base, operation, backupDir, s
     if (!prior.ok && prior.status !== 404) throw Error(`Pod read returned HTTP ${prior.status}.`);
     const before = prior.ok ? await boundedRead(prior) : null,
       etag = prior.headers.get('etag');
+    if (Object.hasOwn(operation, 'expectedHash') && operation.expectedHash !== (before ? hash(before) : null)) throw Error('Observation history changed concurrently; retry the import.');
     if (prior.ok && (!etag || etag.startsWith('W/'))) throw Error('Pod did not supply a strong ETag.');
     let body = operation.data,
-      added = 0;
+      added = operation.addedRecords || 0;
     if (operation.op === 'append') {
       const result = mergeHistory(before ? JSON.parse(before) : [], operation.rows, operation.timestampFields, operation.keyFields);
       added = result.added;

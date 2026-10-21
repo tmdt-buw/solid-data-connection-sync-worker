@@ -1,3 +1,8 @@
+import { observationOptions, observationWindow } from './observationCore.js';
+import { observationState, planObservationWrites, commitObservationPlan } from './observationStorage.js';
+import path from 'node:path';
+import fs from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { appendHistory } from "./connectionHistory.js";
 import { saveOriginalPayloads } from "./connectionPayloads.js";
 import { config } from "./config.js";
@@ -576,6 +581,26 @@ async function saveHomeAssistantSolidSyncJson(
   }, { captured_at: observedAt.toISOString(), measurements });
 }
 
+export async function customObservationWindow(webId, fetch, connection) {
+  const options = observationOptions(connection.options);
+  const indexUrl = normalizeCustomStorageDocumentUrl(webId, connection.storageDocumentUrl, connection.id) + '.observations.json';
+  const { value } = await observationState(fetch, indexUrl, options);
+  return options.incremental ? observationWindow(value, options) : null;
+}
+async function saveCustomObservations(webId, fetch, connection, response, observedAt) {
+  const documentUrl = normalizeCustomStorageDocumentUrl(webId, connection.storageDocumentUrl, connection.id) + '.observations.json';
+  const options = observationOptions(connection.options);
+  const plan = await planObservationWrites(fetch, documentUrl, response.body, options, { window: response.window });
+  await ensureContainerAtUrl(getContainerUrlForDocument(documentUrl), fetch);
+  const parent = path.join(path.dirname(config.dbPath), 'observation-backups', createHash('sha256').update(documentUrl).digest('hex'));
+  const folder = path.join(parent, new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID());
+  await commitObservationPlan(fetch, plan, folder);
+  try {
+    const names = (await fs.readdir(parent)).filter(n => /^\d{4}-\d{2}-\d{2}T[0-9TZ-]+-[a-f0-9-]{36}$/.test(n)).sort().reverse();
+    for (const name of names.slice(7)) await fs.rm(path.join(parent, name), { recursive: true });
+  } catch { /* A verified write remains successful if retention is delayed. */ }
+  return { documentUrl, count: plan.added, duplicates: plan.duplicates, observedAt };
+}
 export async function saveCustomApiResponse(
   webId,
   fetch,
@@ -583,6 +608,7 @@ export async function saveCustomApiResponse(
   response,
   observedAt = new Date()
 ) {
+  if (response.storageMode === "observations") return saveCustomObservations(webId, fetch, connection, response, observedAt);
   const documentUrl = normalizeCustomStorageDocumentUrl(
     webId,
     connection?.storageDocumentUrl,

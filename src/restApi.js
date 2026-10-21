@@ -1,3 +1,4 @@
+import { observationOptions, observationWindow, resolveTimeUrl, recordsInWindow, mergeObservations } from './observationCore.js';
 import { connectionFetch, connectionTarget } from "./connectionFetch.js";
 
 const MiB = 1024 * 1024;
@@ -40,8 +41,10 @@ export function validateRestOptions(connection) {
   }
   const storageMode = options.storageMode || "history"; // Existing connections retain their history.
   const responseMode = options.responseMode || "auto";
+  if (storageMode === "observations") { observationOptions(options); if (options.mode === "stream" || ["text", "binary"].includes(responseMode)) throw Error("Invalid observation settings."); }
+  if (options.incremental && storageMode !== "observations") throw Error("Invalid observation settings.");
   const pagination = options.pagination || (options.nextPagePath ? "json" : "none");
-  if (!["original", "history"].includes(storageMode) || !["auto", "json", "text", "binary"].includes(responseMode) || !["none", "json", "link"].includes(pagination)) throw new Error("Unsupported response or storage setting.");
+  if (!["original", "history", "observations"].includes(storageMode) || !["auto", "json", "text", "binary"].includes(responseMode) || !["none", "json", "link"].includes(pagination)) throw new Error("Unsupported response or storage setting.");
   if (storageMode === "original" && options.responsePath) throw new Error("Field selection requires JSON history storage.");
   if (pagination === "json" && !options.nextPagePath) throw new Error("JSON pagination requires a next-page path.");
   if ((options.responsePath || pagination === "json") && ["text", "binary"].includes(responseMode)) throw new Error("JSON paths require a JSON response.");
@@ -50,8 +53,8 @@ export function validateRestOptions(connection) {
   if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 20) throw new Error("Page limit must be between 1 and 20.");
   const timeoutMs = Number(options.timeoutSeconds || 20) * 1000;
   if (!Number.isFinite(timeoutMs) || timeoutMs < 1000 || timeoutMs > 60000) throw new Error("Timeout must be between 1 and 60 seconds.");
-  const maxResponseMiB = Number(options.maxResponseMiB ?? (storageMode === "original" ? 8 : 2));
-  if (!Number.isInteger(maxResponseMiB) || maxResponseMiB < 1 || maxResponseMiB > (storageMode === "original" ? 32 : 2)) throw new Error("Response limit must be 1–32 MiB for original files or 1–2 MiB for JSON history.");
+  const maxResponseMiB = Number(options.maxResponseMiB ?? (storageMode !== "history" ? 8 : 2));
+  if (!Number.isInteger(maxResponseMiB) || maxResponseMiB < 1 || maxResponseMiB > (storageMode !== "history" ? 32 : 2)) throw new Error("Response limit must be 1–32 MiB for original files or 1–2 MiB for JSON history.");
   return { ...options, method, requestContentType, requestBytes, storageMode, responseMode, pagination, maxPages, timeoutMs, maxBytes: maxResponseMiB * MiB };
 }
 // Split Link values without treating commas within a URL or quoted parameter as separators.
@@ -130,8 +133,11 @@ export function buildRequestHeaders(connection, options) {
   if (options.method === "POST") headers.set("Content-Type", options.requestContentType);
   return headers;
 }
-export async function fetchCustomApi(connection, { fetcher = connectionFetch } = {}) {
+export async function fetchCustomApi(connection, { fetcher = connectionFetch, window: suppliedWindow, now = new Date() } = {}) {
   const options = validateRestOptions(connection);
+  const observations = options.storageMode === "observations" ? observationOptions(options) : null;
+  const window = observations?.incremental ? suppliedWindow || observationWindow(null, observations, now) : null;
+  if (window) connection = { ...connection, endpoint: resolveTimeUrl(connection.endpoint || connection.url, window) };
   const first = new URL(connection.endpoint || connection.url);
   const headers = buildRequestHeaders(connection, options);
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), options.timeoutMs);
@@ -153,7 +159,7 @@ export async function fetchCustomApi(connection, { fetcher = connectionFetch } =
       bytes += raw.length;
       if (bytes > options.maxBytes) throw new Error("Combined API response exceeds the configured size limit. No partial response was saved.");
       const contentType = response.headers.get("content-type") || "";
-      const { body, bodyType } = decodeBody(raw, contentType, options.responseMode, Boolean(options.responsePath || options.pagination === "json"));
+      const { body, bodyType } = decodeBody(raw, contentType, options.responseMode, Boolean(observations || options.responsePath || options.pagination === "json"));
       if (bodyType === "binary" && options.storageMode === "history") throw new Error("Binary responses require original-file storage.");
       results.push(jsonPointer(body, options.responsePath));
       rawPages.push({ bytes: raw, contentType: contentType || "application/octet-stream", bodyType });
@@ -170,7 +176,9 @@ export async function fetchCustomApi(connection, { fetcher = connectionFetch } =
         method: options.method, status: response.status, statusText: response.statusText,
         contentType, headers: safeHeaders, bodyType, truncated: false };
     }
-    return { ...last, body: results.length === 1 ? results[0] : results.flat(), rawPages,
+    let body = results.length === 1 ? results[0] : results.flat();
+    if (observations) body = mergeObservations([], recordsInWindow(body, observations, window), observations).rows;
+    return { ...last, body, rawPages, ...(window ? { window } : {}),
       storageMode: options.storageMode, pages: rawPages.length, bytes };
   } catch (error) {
     if (controller.signal.aborted) throw new Error("Source request timed out.");

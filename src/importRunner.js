@@ -1,61 +1,67 @@
+import { prepareClimate } from './climateStation.js';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { connectionFetch } from './connectionFetch.js';
-import { writeImportResource } from './importStorage.js';
+import { writeImportResource, ensureImportBase } from './importStorage.js';
+import { validateSource } from './importTemplates.js';
 export const PROVIDERS = Object.freeze({
+  'wuppertal-climate': { name: 'Wuppertal - Climate station', hosts: ['tiles.cismet.de', 'klima.rgeo.de'], group: 'climate' },
   udsp: {
-    name: 'Wuppertal · UDSP sensors',
+    name: 'Wuppertal - UDSP sensors',
     hosts: ['api.udsp.wuppertal.de'],
     group: 'udsp'
   },
   bicycle: {
-    name: 'Wuppertal · Bicycle counters',
+    name: 'Wuppertal - Bicycle counters',
     hosts: ['element-iot.com'],
     group: 'bicycle'
   },
   openmeteo: {
-    name: 'Open-Meteo · Weather and air quality',
+    name: 'Open-Meteo - Weather and air quality',
     hosts: ['api.open-meteo.com', 'air-quality-api.open-meteo.com'],
     group: 'health'
   },
   bbk: {
-    name: 'BBK / NINA · Warnings',
+    name: 'BBK / NINA - Warnings',
     hosts: ['warnung.bund.de'],
     group: 'health'
   },
   'sensor-community': {
-    name: 'Sensor.Community · Measurements and GeoJSON',
+    name: 'Sensor.Community - Measurements and GeoJSON',
     hosts: ['data.sensor.community'],
     group: 'health'
   },
   pegelonline: {
-    name: 'PEGELONLINE · Water levels',
+    name: 'PEGELONLINE - Water levels',
     hosts: ['www.pegelonline.wsv.de'],
     group: 'health'
   },
   uba: {
-    name: 'Umweltbundesamt · Air quality',
+    name: 'Umweltbundesamt - Air quality',
     hosts: ['luftdaten.umweltbundesamt.de'],
     group: 'health'
   },
   'dwd-health-alerts': {
-    name: 'DWD · Health alerts',
+    name: 'DWD - Health alerts',
     hosts: ['opendata.dwd.de'],
     group: 'health'
   },
   'dwd-daily-climate': {
-    name: 'DWD · Daily climate (ZIP → CSV)',
+    name: 'DWD - Daily climate (ZIP → CSV)',
     hosts: ['opendata.dwd.de'],
     group: 'health'
   }
 });
 export async function prepareImport(provider, {
   sourceSecret = '',
+  source = {},
   fetcher = connectionFetch,
-  signal
+  signal, podFetch, targetBase, preview = false, now
 } = {}) {
   if (!Object.hasOwn(PROVIDERS, provider)) throw Error('Unknown import provider.');
+  const settings = validateSource(provider, source);
+  if (provider === 'wuppertal-climate') return prepareClimate({ source: settings, sourceSecret, fetcher, signal, podFetch, targetBase, preview, now });
   const child = spawn('python3', ['-B', fileURLToPath(new URL('./importProviders/runner.py', import.meta.url))], {
     env: {
       PATH: process.env.PATH,
@@ -96,7 +102,8 @@ export async function prepareImport(provider, {
     child.kill();
   }, 12 * 60 * 1000);
   child.stdin.write(JSON.stringify({
-    provider
+    provider,
+    source: settings
   }) + '\n');
   try {
     for await (const line of lines) {
@@ -167,11 +174,14 @@ export async function runImport(row, {
   fetcher
 } = {}) {
   const operations = await prepareImport(row.provider, {
+    source: row.source || {},
+    podFetch, targetBase: row.targetBase,
     sourceSecret,
     signal,
     fetcher
   });
   const results = [];
+  await ensureImportBase(podFetch, row.targetBase, row.ownerWebId, signal);
   for (const operation of operations) {
     if (signal?.aborted) throw Error('Import stopped.');
     results.push(await writeImportResource(podFetch, row.targetBase, operation, backupDir, signal));
@@ -180,6 +190,7 @@ export async function runImport(row, {
     files: results.length,
     changed: results.filter(r => r.changed).length,
     added: results.reduce((n, r) => n + (r.added || 0), 0),
-    resources: results
+    resources: results,
+    ...(operations.warnings ? { warnings: operations.warnings, observation: operations.observationResult } : {})
   };
 }

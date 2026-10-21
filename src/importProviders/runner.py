@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import urllib.parse
 import health
 
+SOURCE = {}
+
 
 def rpc(message):
     print(json.dumps(message, separators=(',', ':')), flush=True)
@@ -54,8 +56,7 @@ def append(path, rows, timestamp_fields, key_fields):
 
 
 def udsp():
-    rows = json.loads(download('https://api.udsp.wuppertal.de/stellio/public/umwelt/ngsi-ld/v1/entities?type=IOPlant&options=keyValues',
-                              headers={'NGSILD-Tenant': 'testumwelt'})[0])
+    rows = json.loads(download(SOURCE['sourceUrl'], headers={'NGSILD-Tenant': SOURCE['tenant']})[0])
     if not isinstance(rows, list) or not rows:
         raise ValueError('Missing UDSP entities')
     for row in sorted(rows, key=lambda value: value.get('id', '')):
@@ -67,7 +68,7 @@ def udsp():
 
 
 def bicycle():
-    devices = json.loads(Path(__file__).with_name('devices.json').read_text())
+    devices = {item['name']: item['id'] for item in SOURCE['devices']}
     replacements = {'ä': 'ae', 'ö': 'oe', 'ü': 'ue', 'Ä': 'Ae', 'Ö': 'Oe', 'Ü': 'Ue', 'ß': 'ss', ' ': '_', ':': '', '/': '_'}
     for name, device in devices.items():
         rows = fetch_json(f'https://element-iot.com/api/v1/devices/{device}/readings?limit=100&sort=measured_at&sort_direction=desc')
@@ -84,7 +85,21 @@ def bicycle():
 
 
 def main():
+    global SOURCE
     request = json.loads(sys.stdin.readline())
+    SOURCE = request['source']
+    for key, target in [('latitude', 'WUPPERTAL_LAT'), ('longitude', 'WUPPERTAL_LON'),
+                        ('locationName', 'LOCATION_NAME'), ('regionCode', 'BBK_ARS'), ('city', 'UBA_CITY')]:
+        if key in SOURCE:
+            setattr(health, target, SOURCE[key])
+    if 'city' in SOURCE:
+        health.DWD_CITY = SOURCE['city']
+    radius = {'sensor-community':'SENSOR_RADIUS_KM', 'pegelonline':'PEGEL_RADIUS_KM',
+              'uba':'UBA_RADIUS_KM', 'dwd-daily-climate':'DWD_DAILY_RADIUS_KM'}
+    if 'radiusKm' in SOURCE:
+        setattr(health, radius[request['provider']], SOURCE['radiusKm'])
+    if 'maxStations' in SOURCE:
+        setattr(health, 'PEGEL_MAX_STATIONS' if request['provider']=='pegelonline' else 'DWD_MAX_DAILY_STATIONS', SOURCE['maxStations'])
     health.fetch_json = fetch_json
     health.download_url = download
     health.upload_bytes = upload_bytes

@@ -1,3 +1,4 @@
+import { OBSERVATION_ERRORS } from './observationCore.js';
 import Database from 'better-sqlite3';
 import path from 'node:path';
 import fs from 'node:fs/promises';
@@ -7,6 +8,8 @@ import { config } from './config.js';
 import { openConnectionSecret, sealConnectionSecret } from './connectionSecrets.js';
 import { PROVIDERS, runImport } from './importRunner.js';
 import { targetUrl } from './importStorage.js';
+import { validateSource } from './importTemplates.js';
+import { ImportEditor, EDITOR_ERRORS } from './importEditor.js';
 export function validateSchedule(schedule) {
   if (schedule?.kind === 'interval' && Number.isInteger(schedule.seconds) && schedule.seconds >= 600 && schedule.seconds <= 604800) return {
     kind: 'interval',
@@ -83,7 +86,8 @@ export class ImportStore {
       ...r
     }) => ({
       ...r,
-      name: PROVIDERS[r.provider].name,
+      name: r.name || PROVIDERS[r.provider].name,
+      source: validateSource(r.provider, r.source),
       group: PROVIDERS[r.provider].group
     }));
   }
@@ -197,7 +201,7 @@ export class ManagedImports {
       };
     } catch (error) {
       const message = error?.message || '';
-      const safe = /^(Source returned HTTP \d+\.|Pod (read|write|container creation) returned HTTP \d+\.|Provider returned no resources\.|Existing history is not a JSON record array\.|Source record has no valid timestamp\.|Pod write verification failed\.|Import credential owner differs\.|Provider preparation failed\.|Pod resource changed concurrently; import stopped\.)$/.test(message);
+      const safe = OBSERVATION_ERRORS.includes(message) || ['Invalid climate station response.', 'Climate sources are unavailable. Existing data was retained.'].includes(message) || /^(Source returned HTTP \d+\.|Pod (read|write|container creation) returned HTTP \d+\.|Provider returned no resources\.|Existing history is not a JSON record array\.|Source record has no valid timestamp\.|Pod write verification failed\.|Import credential owner differs\.|Provider preparation failed\.|Pod resource changed concurrently; import stopped\.)$/.test(message);
       state = {
         ...previous,
         status: 'failed',
@@ -227,38 +231,73 @@ export class ManagedImports {
   async stop() {
     this.stopping = true;
     clearInterval(this.timer);
+    await this.editor?.stop();
     this.controller?.abort();
     await this.running?.catch(() => {});
   }
 }
 export function registerImportRoutes(app, imports) {
-  app.get('/participants/imports', (req, res) => res.set('Cache-Control', 'no-store').json({
-    imports: imports.store.list(req.authenticatedWebId).filter(row => row.ownerWebId === req.authenticatedWebId || req.isProfileAdmin)
-  }));
+  const editor = new ImportEditor(imports);
+  imports.editor = editor;
+  const visible = req => imports.store.list(req.authenticatedWebId).filter(row => row.ownerWebId === req.authenticatedWebId || req.isProfileAdmin);
+  const failure = (res, error) => res.status(400).json({
+    error: EDITOR_ERRORS.includes(error?.message) || ['Import takeover has not been approved.'].includes(error?.message) ? error.message : 'Import settings could not be saved.'
+  });
+  app.get('/participants/imports', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+      if (req.query.preview) return res.json({
+        preview: editor.read(req.query.preview, req.authenticatedWebId, req.isProfileAdmin)
+      });
+      return res.json({
+        imports: visible(req),
+        ...editor.metadata(req.authenticatedWebId, req.isProfileAdmin)
+      });
+    } catch (error) {
+      return failure(res, error);
+    }
+  });
   app.post('/participants/imports', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const {
         id,
         action,
-        changes
+        changes,
+        draft,
+        previewId
       } = req.body || {},
       actor = req.authenticatedWebId;
     try {
-      const visible = imports.store.get(id);
-      if (!visible || visible.ownerWebId !== actor && !req.isProfileAdmin) return res.status(403).json({
+      if (action === 'cancel-preview') {
+        editor.cancel(previewId, actor, req.isProfileAdmin);
+        return res.json({
+          ok: true
+        });
+      }
+      if (action === 'preview') return res.status(202).json({
+        ok: true,
+        preview: editor.begin(id, draft, actor, req.isProfileAdmin)
+      });
+      if (action === 'save') {
+        const savedId = editor.save(previewId, actor, req.isProfileAdmin);
+        return res.json({
+          ok: true,
+          id: savedId,
+          imports: visible(req)
+        });
+      }
+      const row = imports.store.get(id);
+      if (!imports.store.allowed(row, actor) || row.ownerWebId !== actor && !req.isProfileAdmin) return res.status(403).json({
         error: 'Import is not accessible.'
       });
       if (action === 'update') {
         imports.store.update(id, actor, changes);
         return res.json({
           ok: true,
-          imports: imports.store.list(actor).filter(row => row.ownerWebId === actor || req.isProfileAdmin)
+          imports: visible(req)
         });
       }
       if (action === 'run') {
-        const row = imports.store.get(id);
-        if (!imports.store.allowed(row, actor)) return res.status(403).json({
-          error: 'Import is not accessible.'
-        });
         if (!row.activated || !row.enabled || imports.running || row.leaseUntil > Date.now()) return res.status(409).json({
           error: 'Import is paused or another import is running.'
         });
@@ -271,10 +310,7 @@ export function registerImportRoutes(app, imports) {
         error: 'Invalid import action.'
       });
     } catch (error) {
-      const allowed = ['Import is not accessible.', 'Import is running. Try again after completion.', 'Invalid import schedule.', 'Invalid import settings.', 'Import takeover has not been approved.'];
-      return res.status(400).json({
-        error: allowed.includes(error.message) ? error.message : 'Import settings could not be saved.'
-      });
+      return failure(res, error);
     }
   });
 }
