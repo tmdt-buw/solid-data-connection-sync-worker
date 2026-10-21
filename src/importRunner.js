@@ -1,3 +1,4 @@
+import { prepareBicycle } from './bicycleImport.js';
 import { prepareClimate } from './climateStation.js';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
@@ -61,6 +62,7 @@ export async function prepareImport(provider, {
 } = {}) {
   if (!Object.hasOwn(PROVIDERS, provider)) throw Error('Unknown import provider.');
   const settings = validateSource(provider, source);
+  if (provider === 'bicycle') return prepareBicycle({ source: settings, sourceSecret, fetcher, signal, podFetch, targetBase, now });
   if (provider === 'wuppertal-climate') return prepareClimate({ source: settings, sourceSecret, fetcher, signal, podFetch, targetBase, preview, now });
   const child = spawn('python3', ['-B', fileURLToPath(new URL('./importProviders/runner.py', import.meta.url))], {
     env: {
@@ -191,6 +193,7 @@ export async function runImport(row, {
     changed: results.filter(r => r.changed).length,
     added: results.reduce((n, r) => n + (r.added || 0), 0),
     resources: results,
+    ...(operations.bicycleResult ? { bicycle: operations.bicycleResult } : {}),
     ...(operations.warnings ? { warnings: operations.warnings, observation: operations.observationResult } : {})
   };
 }

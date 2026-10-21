@@ -32,7 +32,7 @@ const fields = {
       name,
       id
     }))
-  }],
+  }, number('initialLookbackHours', 'Initial history (hours)', 168, 1, 8760), number('windowHours', 'Maximum time window (hours)', 24, 1, 168), number('overlapMinutes', 'Overlap (minutes)', 60, 0, 1440)],
   openmeteo: [...location, locationName],
   bbk: [text('regionCode', 'Region code (ARS)', '051240000000', {
     pattern: '^\\d{12}$',
@@ -50,12 +50,9 @@ export function importTemplates() {
     name: p.name,
     fields: fields[id],
     requiresSourceSecret: ['bicycle', 'wuppertal-climate'].includes(id),
-    defaultSchedule: ['udsp', 'bicycle'].includes(id) ? {
-      kind: 'daily',
-      at: id === 'udsp' ? '10:03' : '10:10'
-    } : {
+    defaultSchedule: {
       kind: 'interval',
-      seconds: id === 'wuppertal-climate' ? 600 : id === 'dwd-daily-climate' ? 86400 : id === 'dwd-health-alerts' ? 10800 : 3600
+      seconds: ['udsp', 'bicycle', 'wuppertal-climate'].includes(id) ? 600 : id === 'dwd-daily-climate' ? 86400 : id === 'dwd-health-alerts' ? 10800 : 3600
     }
   }));
 }
@@ -84,6 +81,7 @@ export function validateSource(provider, input = {}) {
     }
     result[field.key] = value;
   }
+  if (provider === 'bicycle' && result.overlapMinutes >= result.windowHours * 60) throw Error('Invalid source settings.');
   return result;
 }
 export function preserveSourcePaths(provider, previous, next) {

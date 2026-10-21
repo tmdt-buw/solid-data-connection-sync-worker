@@ -226,7 +226,7 @@ export class ImportEditor {
         }
         let sample, added = operation.addedRecords, records;
         if (operation.op === 'append') {
-          const merged = mergeHistory(previous ? JSON.parse(previous) : [], operation.rows, operation.timestampFields, operation.keyFields);
+          const merged = mergeHistory(previous ? JSON.parse(previous) : [], operation.rows, operation.timestampFields, operation.keyFields, { allowHistorical: operation.allowHistorical === true });
           added = merged.added;
           records = operation.rows.length;
           sample = operation.rows.slice(0, 2);

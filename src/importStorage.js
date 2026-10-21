@@ -62,7 +62,7 @@ function canonical(value) {
   if (value && typeof value === 'object') return '{' + Object.keys(value).sort().map(k => JSON.stringify(k) + ':' + canonical(value[k])).join(',') + '}';
   return JSON.stringify(value);
 }
-export function mergeHistory(existing, incoming, timestampFields, keyFields) {
+export function mergeHistory(existing, incoming, timestampFields, keyFields, { allowHistorical = false } = {}) {
   if (!Array.isArray(existing) || !Array.isArray(incoming) || [...existing, ...incoming].some(r => !r || typeof r !== 'object' || Array.isArray(r))) throw Error('Existing history is not a JSON record array.');
   const timestamp = row => {
     for (const f of timestampFields) {
@@ -88,11 +88,11 @@ export function mergeHistory(existing, incoming, timestampFields, keyFields) {
     const time = timestamp(row),
       id = key(row);
     if (!Number.isFinite(time)) throw Error('Source record has no valid timestamp.');
-    if (time <= latest || keys.has(id)) continue;
+    if ((!allowHistorical && time <= latest) || keys.has(id)) continue;
     added.push(row);
     keys.add(id);
   }
-  // Keep every existing record, its order and fields. Only append newer records.
+  // Keep every existing record, its order and fields. Historical additions are opt-in.
   return {
     rows: existing.concat(added),
     added: added.length
@@ -115,7 +115,7 @@ export async function writeImportResource(fetcher, base, operation, backupDir, s
     let body = operation.data,
       added = operation.addedRecords || 0;
     if (operation.op === 'append') {
-      const result = mergeHistory(before ? JSON.parse(before) : [], operation.rows, operation.timestampFields, operation.keyFields);
+      const result = mergeHistory(before ? JSON.parse(before) : [], operation.rows, operation.timestampFields, operation.keyFields, { allowHistorical: operation.allowHistorical === true });
       added = result.added;
       if (!added) return {
         path: operation.path,

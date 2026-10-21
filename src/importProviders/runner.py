@@ -67,23 +67,6 @@ def udsp():
         append(path, [row], ['https://context.udsp.wuppertal.de/smartdatamodels-fields.jsonld#/definitions/dateObserved', 'timeStamp'], [])
 
 
-def bicycle():
-    devices = {item['name']: item['id'] for item in SOURCE['devices']}
-    replacements = {'ä': 'ae', 'ö': 'oe', 'ü': 'ue', 'Ä': 'Ae', 'Ö': 'Oe', 'Ü': 'Ue', 'ß': 'ss', ' ': '_', ':': '', '/': '_'}
-    for name, device in devices.items():
-        rows = fetch_json(f'https://element-iot.com/api/v1/devices/{device}/readings?limit=100&sort=measured_at&sort_direction=desc')
-        if isinstance(rows, dict):
-            rows = next((rows[k] for k in ['body', 'data', 'items', 'results', 'readings', 'packets'] if isinstance(rows.get(k), list)), None)
-        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
-            raise ValueError('Invalid Element IoT records')
-        for old, new in replacements.items():
-            name = name.replace(old, new)
-        name = ''.join(c for c in name if c.isalnum() or c in '_-.')
-        append(f'bicycle_{name}_{device}.json', rows,
-               ['measured_at', 'transceived_at', 'created_at', 'updated_at', 'timestamp', 'time'],
-               ['id', 'uuid', 'packet_id', 'reading_id'])
-
-
 def main():
     global SOURCE
     request = json.loads(sys.stdin.readline())
@@ -105,7 +88,7 @@ def main():
     health.upload_bytes = upload_bytes
     health.upload_json = upload_json
     health.provider_target_container = lambda args, provider: 'https://import.invalid/' + provider + '/'
-    recipes = {'udsp': udsp, 'bicycle': bicycle}
+    recipes = {'udsp': udsp}
     for name in ['openmeteo', 'bbk', 'sensor-community', 'pegelonline', 'uba', 'dwd-health-alerts', 'dwd-daily-climate']:
         fn = getattr(health, 'refresh_' + name.replace('-', '_'))
         recipes[name] = lambda fn=fn: fn(SimpleNamespace(max_resource_mb=32), None)
