@@ -1,3 +1,5 @@
+import { GZIP_ERRORS } from './importGzip.js';
+import { AQ_MESH_ERRORS } from './aqMeshImport.js';
 import { OBSERVATION_ERRORS } from './observationCore.js';
 import Database from 'better-sqlite3';
 import path from 'node:path';
@@ -201,7 +203,7 @@ export class ManagedImports {
       };
     } catch (error) {
       const message = error?.message || '';
-      const safe = OBSERVATION_ERRORS.includes(message) || ['Invalid bicycle import response or checkpoint. Existing data was retained.', 'Invalid climate station response.', 'Climate sources are unavailable. Existing data was retained.'].includes(message) || /^(Source returned HTTP \d+\.|Pod (read|write|container creation) returned HTTP \d+\.|Provider returned no resources\.|Existing history is not a JSON record array\.|Source record has no valid timestamp\.|Pod write verification failed\.|Import credential owner differs\.|Provider preparation failed\.|Pod resource changed concurrently; import stopped\.)$/.test(message);
+      const safe = AQ_MESH_ERRORS.includes(message) || GZIP_ERRORS.includes(message) || OBSERVATION_ERRORS.includes(message) || ['Invalid bicycle import response or checkpoint. Existing data was retained.', 'Invalid climate station response.', 'Climate sources are unavailable. Existing data was retained.'].includes(message) || /^(Source returned HTTP \d+\.|Pod (read|write|container creation) returned HTTP \d+\.|Provider returned no resources\.|Existing history is not a JSON record array\.|Source record has no valid timestamp\.|Pod write verification failed\.|Import credential owner differs\.|Provider preparation failed\.|Pod resource changed concurrently; import stopped\.)$/.test(message);
       state = {
         ...previous,
         status: 'failed',

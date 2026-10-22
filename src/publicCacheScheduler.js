@@ -1,10 +1,12 @@
+import {discoverEnvironmentalSources, resolveEnvironmentalSource, readEnvironmentalSource} from './environmentalSources.js';
+import { environmentalCatalogSources } from './environmentalCatalog.js';
 import { randomUUID } from "node:crypto";
 import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import { config } from "./config.js";
 import { fetchPublicDocument } from "./publicCacheFetch.js";
 import { loadPublicCatalog, mapLimited } from "./publicCatalogCache.js";
-import { PUBLIC_MONITORING_SOURCES } from "./publicMonitoringSources.js";
+import { PUBLIC_MONITORING_SOURCES, isImportHistorySource } from "./publicMonitoringSources.js";
 const compress = promisify(gzip);
 
 export class PublicCacheScheduler {
@@ -17,6 +19,9 @@ export class PublicCacheScheduler {
     this.now = now;
     this.monitoring = new Map();
     this.catalogs = new Map();
+    this.environmental = new Map();
+    this.environmentalSources = new Map();
+    this.environmentalReads = new Map();
     this.jobs = new Map();
     this.timers = new Set();
     this.controllers = new Set();
@@ -49,10 +54,16 @@ export class PublicCacheScheduler {
       let bytes = 0;
       await mapLimited(this.sources, 4, async (url) => {
         try {
-          const doc = await this.readDocument(url, {
+          const readOptions = {
             signal, maxBytes: 32 * 1024 * 1024,
-            maxDecodedBytes: url.endsWith(".json.gz") ? 128 * 1024 * 1024 : 32 * 1024 * 1024,
-          });
+            maxDecodedBytes: url.endsWith(".json.gz") || isImportHistorySource(url) ? 128 * 1024 * 1024 : 32 * 1024 * 1024,
+          };
+          let doc;
+          if (isImportHistorySource(url)) {
+            try { doc = await this.readDocument(url + '.gz', readOptions); }
+            catch (error) { if (error.status !== 404) throw error; }
+          }
+          doc ||= await this.readDocument(url, readOptions);
           if (!/json/i.test(doc.contentType)) throw new Error("Expected JSON source.");
           // Preserve source text for the existing station truncation-repair parser.
           const size = Buffer.byteLength(doc.body);
@@ -93,19 +104,88 @@ export class PublicCacheScheduler {
         try {
           const snapshot = await loadPublicCatalog(registry, sharedRead, { signal });
           this.catalogs.set(key, { ...snapshot, ...this.stamp(this.settings.catalogIntervalMs) });
-        } catch { this.catalogs.delete(key); }
+          const sources = environmentalCatalogSources(snapshot), documents = new Map();
+          let sourceBytes = 0;
+          await mapLimited(sources, 2, async (source) => {
+            try {
+              const doc = await this.readDocument(source.sourceUrl, { signal, maxBytes: 16 * 1024 * 1024, maxDecodedBytes: 64 * 1024 * 1024 });
+              const rows = JSON.parse(doc.body);
+              if (!Array.isArray(rows) || rows.length > 200000) throw Error('Invalid environmental history.');
+              sourceBytes += Buffer.byteLength(doc.body);
+              if (sourceBytes > 128 * 1024 * 1024) throw Error('Environmental snapshot exceeds limit.');
+              documents.set(source.sourceUrl, { ...source, compressedBody: await compress(doc.body) });
+            } catch { /* Do not retain a public resource after access is revoked. */ }
+          });
+          if (signal.aborted) this.environmental.delete(key);
+          else this.environmental.set(key, { sources, documents, ...this.stamp(this.settings.catalogIntervalMs) });
+          await this.refreshEnvironmentalSources(key, snapshot, signal);
+        } catch { this.catalogs.delete(key); this.environmental.delete(key); this.environmentalSources.delete(key); }
       });
     });
   }
 
+  async refreshEnvironmentalSources(key, catalog, signal) {
+    const sources=discoverEnvironmentalSources(catalog), documents=new Map(); let bytes=0;
+    const resolved=[];
+    await mapLimited(sources,3,async source=>{
+      try { resolved.push(await resolveEnvironmentalSource(source,this.readDocument,signal)); }
+      catch { resolved.push({...source,files:[{url:source.sourceUrl,time:null}],error:'archive-unavailable'}); }
+    });
+    await mapLimited(resolved,3,async source=>{
+      if(source.error)return;
+      try {
+        const doc=await readEnvironmentalSource(source.sourceUrl,source,this.readDocument,signal);
+        const size=Buffer.byteLength(doc.body); if(bytes+size>256*1024*1024)throw Error('Source cache capacity exceeded.');bytes+=size;
+        source.downloadUrl=doc.url;source.bytes=size;
+        documents.set(source.sourceUrl,{compressedBody:await compress(doc.body),contentType:doc.contentType,downloadUrl:doc.url});
+      } catch { source.error='unavailable'; }
+    });
+    if(signal.aborted)this.environmentalSources.delete(key);
+    else this.environmentalSources.set(key,{sources:resolved,documents,...this.stamp(this.settings.catalogIntervalMs)});
+  }
+
+  getEnvironmentalSources(registry) {
+    const value=this.environmentalSources.get(registry);
+    return this.settings.enabled&&value&&Date.parse(value.expiresAt)>this.now()?value:null;
+  }
+
+  async getEnvironmentalFile(registry,url) {
+    const snapshot=this.getEnvironmentalSources(registry);if(!snapshot)return null;
+    const source=snapshot.sources.find(s=>s.files.some(f=>f.url===url));if(!source)return null;
+    if(snapshot.documents.has(url))return snapshot.documents.get(url);
+    const key=registry+'\n'+url;
+    if(this.environmentalReads.has(key))return this.environmentalReads.get(key);
+    if(this.environmentalReads.size>=8)throw Error('History requests busy.');
+    const request=(async()=>{
+      const doc=await readEnvironmentalSource(url,source,this.readDocument,AbortSignal.timeout(45000));
+      const value={compressedBody:await compress(doc.body),contentType:doc.contentType,downloadUrl:doc.url};
+      if(this.getEnvironmentalSources(registry)!==snapshot)return null;
+      const used=[...snapshot.documents.values()].reduce((n,d)=>n+d.compressedBody.length,0);
+      if(snapshot.documents.size<512&&used+value.compressedBody.length<=64*1024*1024)snapshot.documents.set(url,value);
+      return value;
+    })().finally(()=>this.environmentalReads.delete(key));
+    this.environmentalReads.set(key,request);return request;
+  }
+
   getMonitoring(url) {
-    const doc = this.monitoring.get(url);
+    const doc = this.monitoring.get(this.monitoringSource(url));
     return this.settings.enabled && doc && Date.parse(doc.expiresAt) > this.now() ? doc : null;
+  }
+
+  monitoringSource(url) {
+    if (this.sources.includes(url)) return url;
+    const legacy = typeof url === 'string' && url.endsWith('.gz') ? url.slice(0, -3) : '';
+    return isImportHistorySource(legacy) && this.sources.includes(legacy) ? legacy : null;
   }
 
   getCatalog(url) {
     const snapshot = this.catalogs.get(url);
     return this.settings.enabled && snapshot && Date.parse(snapshot.expiresAt) > this.now() ? snapshot : null;
+  }
+
+  getEnvironmental(registry) {
+    const value = this.environmental.get(registry);
+    return this.settings.enabled && value && Date.parse(value.expiresAt) > this.now() ? value : null;
   }
 
   getHealth() {
@@ -137,5 +217,7 @@ export class PublicCacheScheduler {
     for (const controller of this.controllers) controller.abort();
     this.monitoring.clear();
     this.catalogs.clear();
+    this.environmental.clear();
+    this.environmentalSources.clear();
   }
 }

@@ -1,5 +1,6 @@
 import { prepareBicycle } from './bicycleImport.js';
 import { prepareClimate } from './climateStation.js';
+import { prepareAqMesh } from './aqMeshImport.js';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -7,7 +8,9 @@ import { connectionFetch } from './connectionFetch.js';
 import { writeImportResource, ensureImportBase } from './importStorage.js';
 import { validateSource } from './importTemplates.js';
 export const PROVIDERS = Object.freeze({
+  'wuppertal-environmental': { name: 'Wuppertal - Weather and water stations', hosts: ['hochwasserportal.wupperverband.de', 'fluggs.wupperverband.de', 'www.no2-wuppertal.de', 'opendata.dwd.de'], group: 'environmental' },
   'wuppertal-climate': { name: 'Wuppertal - Climate station', hosts: ['tiles.cismet.de', 'klima.rgeo.de'], group: 'climate' },
+  'udsp-aq-mesh': { name: 'Wuppertal - AQ Mesh air stations', hosts: ['api.udsp.wuppertal.de'], group: 'udsp' },
   udsp: {
     name: 'Wuppertal - UDSP sensors',
     hosts: ['api.udsp.wuppertal.de'],
@@ -62,6 +65,7 @@ export async function prepareImport(provider, {
 } = {}) {
   if (!Object.hasOwn(PROVIDERS, provider)) throw Error('Unknown import provider.');
   const settings = validateSource(provider, source);
+  if (provider === 'udsp-aq-mesh') return prepareAqMesh({ source: settings, fetcher, signal });
   if (provider === 'bicycle') return prepareBicycle({ source: settings, sourceSecret, fetcher, signal, podFetch, targetBase, now });
   if (provider === 'wuppertal-climate') return prepareClimate({ source: settings, sourceSecret, fetcher, signal, podFetch, targetBase, preview, now });
   const child = spawn('python3', ['-B', fileURLToPath(new URL('./importProviders/runner.py', import.meta.url))], {
@@ -144,6 +148,7 @@ export async function prepareImport(provider, {
         if (totalBytes > 128 * 1024 * 1024) throw Error('Provider run exceeds size limit.');
         answer.data = bytes.toString('base64');
       } else if (['write', 'append'].includes(msg.op)) {
+        if (['udsp', 'wuppertal-environmental'].includes(provider) && msg.op === 'append' && settings.historyCompression === 'gzip') msg.compression = 'gzip';
         if (operations.length >= 200 || outputPaths.has(msg.path)) throw Error('Invalid provider output set.');
         if (msg.op === 'write') msg.data = Buffer.from(msg.data, 'base64');
         outputBytes += msg.op === 'write' ? msg.data.length : Buffer.byteLength(JSON.stringify(msg.rows));

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { writeGzipHistory } from './importGzip.js';
 const MAX = 128 * 1024 * 1024;
 export const hash = value => createHash('sha256').update(value).digest('hex');
 export async function ensureImportBase(fetcher, base, ownerWebId, signal) {
@@ -99,8 +100,10 @@ export function mergeHistory(existing, incoming, timestampFields, keyFields, { a
   };
 }
 export async function writeImportResource(fetcher, base, operation, backupDir, signal) {
+  if (operation.compression === 'gzip') return writeGzipHistory(fetcher, base, operation, backupDir, signal);
   const url = targetUrl(base, operation.path);
   const call = (target, init = {}) => fetcher(target, {
+    headers: { Accept: target.endsWith('.gz') ? 'application/gzip, application/x-gzip, application/octet-stream' : '*/*' },
     ...init,
     redirect: 'error',
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(90000)]) : AbortSignal.timeout(90000)

@@ -103,3 +103,171 @@ only after every data write succeeds. A failed index write can be retried withou
 duplicating records already saved. A changed timestamp/identity configuration must
 use a separate target instead of reinterpreting an existing history. The worker
 retains seven completed before-image backup folders per generic observation target.
+
+## Gzip histories and compatible addresses
+
+UDSP, bicycle and Wuppertal climate support source.historyCompression = "gzip".
+The default remains "json" for existing definitions. Data Connection exposes the
+choice through a translated select field and requires a fresh preview. Once gzip
+is selected, the editor prevents switching it off and stranding existing readers.
+
+UDSP and bicycle each have one full .json.gz history per sensor/counter. Climate
+compresses every indexed daily array. current.geojson, weather-history.json and
+bicycle-sync-state.json stay uncompressed. Climate day entries keep file for
+legacy JSON readers and add compressedFile and compression for gzip readers.
+No catalog metadata is rewritten: existing download URLs and schemas stay valid.
+
+During this compatibility phase, JSON remains the recovery source and is kept
+current alongside gzip. This intentionally does not yet save total Pod disk space;
+removing old JSON or serving it dynamically needs a separate migration. The writer
+checks existing gzip before changing anything, permits only retained prefixes,
+writes JSON conditionally, writes gzip conditionally, and verifies the decompressed
+bytes before the caller advances checkpoints. A partial write is retried even if
+the upstream supplies no new observations. Invalid, divergent, inaccessible or
+missing-original histories stop without replacing gzip with an empty document.
+Expanded content remains bounded to 128 MiB. Gzip alone does not remove the cost
+of reading and rewriting a complete sensor history.
+
+CSS sibling WAC policies are checked before publishing gzip. Inherited siblings
+retain their shared container policy; explicit policies are copied with resource
+and ACL IRIs adjusted before data is published. Unreadable or unsupported ACLs and
+unexpected existing destination policies require review. Existing source ACLs are
+never rewritten. Binary gzip reads accept application/gzip, application/x-gzip and
+application/octet-stream to avoid CSS representation-conversion failures.
+
+The operator command scripts/migrate-import-gzip.mjs reads JSON input on stdin:
+{"id":"wuppertal-udsp","namespace":"test"}. It claims the normal import lease,
+backs up its encrypted definition, converts existing Pod histories without querying
+the upstream, and records a separate gzipMigration result without claiming a new
+successful source retrieval. Take an independent server backup before using it.
+Its migration backups are not included in the normal seven-run retention.
+
+
+## AQ Mesh air stations (UDSP)
+
+The `udsp-aq-mesh` template retrieves a single normalized NGSI-LD entity from
+`https://api.udsp.wuppertal.de/stellio/public/umwelt/ngsi-ld/v1/entities/`.
+The default entity is `urn:ngsi-ld:W_ENV_AQMesh_1932`, tenant `testumwelt`.
+The request sends `NGSILD-Tenant` and the JSON-LD context Link header for
+`https://context.udsp.wuppertal.de/main-context.jsonld`. It does not fetch remote
+contexts, follow redirects, disable TLS verification, or require a source API key.
+
+Create a separate connection and target folder per station. Station ID and tenant
+are fixed after creation so another station cannot replace an existing history.
+The default interval is 600 seconds; Gzip is selected by default. The history is
+`sensor_W_ENV_AQMesh_1932.json.gz` (with a current JSON companion for existing
+readers and recovery, as described above). Every record contains `observedAt`
+and the complete original `entity`, retaining all measurement attributes, units,
+locations and original timestamps. The top-level `observedAt` is the latest
+source measurement timestamp, not the time of retrieval and not a claim that all
+attributes were measured simultaneously.
+
+Identical snapshots are deduplicated by canonical content. Changes and late
+attribute updates are retained even at the same latest timestamp. Source errors,
+wrong entity identities and missing measurement timestamps stop preparation
+before any Pod write. Retrieval is of current snapshots; this endpoint does not
+provide backfill of observations missed between polls. This template does not
+automatically create a catalog entry or add a station to Environmental Monitoring.
+A successful source/Pod preview is required before activating a prepared import.
+
+
+## Catalog-linked Wuppertal weather and water stations
+
+The `wuppertal-environmental` template selects one maintained station from
+`src/importProviders/environmental-stations.json`. It covers four Wupperverband
+weather stations, four Wupper gauges, Bundesallee and DWD 05717 hourly temperature
+and humidity. Historical retrieval is bounded to 1-31 days; actual coverage depends
+on the source. The public Wupperportal JSON supplies measured rows, excluding
+forecast columns, future rows and unfinished precipitation days. Bundesallee uses
+the three-day half-hour CSV, not the thirty-day daily aggregate. Ambiguous local
+DST timestamps and DWD missing-value markers are excluded.
+
+Each definition has its own target and schedule. It appends canonical station,
+UTC observation time, metric, unit and provenance objects to one station JSON/Gzip
+pair using the existing conditional, backed-up storage. Repeated identical rows
+are ignored; changed and late observations are retained. The monitoring reader
+uses the latest stored correction for the same station, timestamp and metric.
+Default provisioning schedules are ten minutes for Wupper, hourly for Bundesallee
+and two-hourly for DWD. Test definitions remain paused unless explicitly enabled.
+
+Catalog records link their gzip distributions through `dcterms:conformsTo` to
+`https://solid-community-server.tmdt.info/gesundestal/public/environmental/environmental-observations-v1.schema.json`.
+The per-registry public catalog cache discovers those links only in the catalogs
+of registered Pod members and reads the public resources without credentials.
+The monitoring app requests that cache using its current profile registry. It
+adds no hard-coded URLs for individual new stations. Public access revocation or
+removal from the catalog removes availability on the next bounded refresh.
+
+Daily precipitation is assigned to the completed interval; it is not fabricated
+into hourly readings. Water levels use their station-specific datum and are not
+averaged across different gauges. Wind speed is m/s. Gauge stations on the city
+border stay visible, and Bundesallee coordinates are marked approximate.
+
+`scripts/provision-environmental.mjs` is an explicit operator deployment helper,
+not an automatic startup migration. It backs up the catalog and definitions,
+seeds paused imports, manually verifies them, then publishes separate Test staging
+metadata or appends new Prod catalog links with a concurrency precondition. It
+requires the existing authorized Gesundes Tal import credentials. The separate
+`scripts/amend-dwd-catalog.mjs` preserves legacy DWD distributions while adding a
+current archive distribution for 05717 and the wind-only station 15200.
+
+The separately approved `publish-environmental-access.mjs --approved-public-read`
+step makes only the new public environmental collection and its ten metadata
+records readable without authentication. It copies effective owner permissions,
+backs up both explicit and inherited ACLs and uses conditional ACL writes. The
+operator must obtain explicit approval for public read access. A folder named
+`public` does not by itself grant access. Test staging remains private.
+
+### Registry catalog sources for Environmental Monitoring
+
+`GET /public-cache/environmental-sources?registry=<registry-url>` returns a
+version 2 source snapshot from the selected registry's actual member catalogs.
+`&source=<file-url>` reads only an enumerated file in that same snapshot. Reads
+are anonymous, DNS-pinned, size-limited and cached per registry; inaccessible
+resources disappear from the next cache snapshot. The old version 1 endpoints
+remain available for existing clients.
+
+The source descriptor includes the dataset title and description, publisher,
+Pod, record URL, distribution, model references, actual download URL, adapter
+ID, parameters and known archive files. Supported model references select a
+bundled transformation. A distribution can explicitly supply:
+
+```turtle
+@prefix env: <https://w3id.org/solid-dataspace/environmental#> .
+<#distribution> env:adapter "bicycle-v1";
+    env:parameters "{\"lat\":51.26,\"lon\":7.17,\"deviceId\":\"counter-id\"}" .
+```
+
+Only known adapter IDs are accepted. Catalog text never executes as a program.
+The monitoring UI displays the exact bundled TypeScript transformation and its
+helpers. The parameters above supplement, rather than replace, the required
+Solid DCAT metadata and `dcterms:conformsTo` representation reference.
+Sensor.Community and DWD distributions use `dcat:accessURL` for their existing
+archive container. Archive children remain restricted to that Pod/container.
+UDSP and bicycle readers prefer existing Gzip histories; a JSON fallback is
+allowed only when the Gzip file does not exist (404), never on denied access.
+
+The monitoring app no longer loads measurement sources from its legacy fixed
+URL lists. Its base map is a static asset. City Tours remains a separate,
+consent-bound aggregate API; it is not made public by catalog registration.
+
+Station markers are independent of measurement files. A distribution can link
+`env:station` nodes in the same record, typed `env:Station`, with `env:stationId`,
+`dcterms:title`, `env:kind` (`weather`, `water`, `soil`, `bicycle`) and WGS84
+`geo:lat` / `geo:long`. Optional `env:locationSource`, `env:locationAccuracy`,
+`env:lastObservedAt` and `env:maxAgeSeconds` document provenance and freshness.
+Coordinates must be valid and unambiguous. The API retains these descriptors
+when the distribution cannot be read, but drops them when its catalog or registry
+membership is no longer available. It does not infer positions or write metadata
+as a side effect of reading the public cache.
+
+The monitoring app renders missing-data markers from these descriptors without
+inserting placeholder measurements into time series or district aggregates.
+Existing readings remain accessible; their status distinguishes available,
+stale, missing, unreadable and unparseable data. Freshness defaults to 24 hours;
+the migrated DWD daily sources use 72 hours for their delayed daily publication.
+Historical weather views evaluate the selected day, preserving raw observations
+while placing station markers at the catalog location. Record metadata should be
+updated by the source owner when a station moves or an additional sensor joins
+an aggregate source; changing measurements alone does not silently change its
+catalog coordinates.

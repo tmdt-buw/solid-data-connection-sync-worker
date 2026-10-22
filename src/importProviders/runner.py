@@ -67,6 +67,11 @@ def udsp():
         append(path, [row], ['https://context.udsp.wuppertal.de/smartdatamodels-fields.jsonld#/definitions/dateObserved', 'timeStamp'], [])
 
 
+def environmental_recipe():
+    import environmental
+    environmental.run(SOURCE, download, rpc)
+
+
 def main():
     global SOURCE
     request = json.loads(sys.stdin.readline())
@@ -88,7 +93,7 @@ def main():
     health.upload_bytes = upload_bytes
     health.upload_json = upload_json
     health.provider_target_container = lambda args, provider: 'https://import.invalid/' + provider + '/'
-    recipes = {'udsp': udsp}
+    recipes = {'udsp': udsp, 'wuppertal-environmental': environmental_recipe}
     for name in ['openmeteo', 'bbk', 'sensor-community', 'pegelonline', 'uba', 'dwd-health-alerts', 'dwd-daily-climate']:
         fn = getattr(health, 'refresh_' + name.replace('-', '_'))
         recipes[name] = lambda fn=fn: fn(SimpleNamespace(max_resource_mb=32), None)

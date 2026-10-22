@@ -1,4 +1,6 @@
 import { OBSERVATION_ERRORS } from './observationCore.js';
+import { AQ_MESH_ERRORS } from './aqMeshImport.js';
+import { GZIP_ERRORS, decodeHistory } from './importGzip.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { Session } from '@inrupt/solid-client-authn-node';
 import { config } from './config.js';
@@ -15,7 +17,7 @@ const normalizedIssuer = value => {
   if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash || u.port) throw Error('Unsupported Solid login provider.');
   return u.href.replace(/\/$/, '');
 };
-export const EDITOR_ERRORS = [...OBSERVATION_ERRORS, 'Invalid climate station response.', 'Climate sources are unavailable. Existing data was retained.', 'Import is not accessible.', 'Import is running. Try again after completion.', 'Invalid import settings.', 'Invalid import schedule.', 'Invalid source settings.', 'Select between 1 and 25 counters.', 'Invalid or duplicate counter.', 'Source URL must use the supported provider without credentials.', 'Unsupported Solid login provider.', 'Enter the Solid client ID and client secret.', 'Enter the source API key.', 'Import credential owner differs.', 'Existing owner, template and target folder must be preserved.', 'Existing counter filenames must be preserved.', 'Existing output names must be preserved. Create a separate import for a new location.', 'Choose a separate target folder for this import.', 'Target folder must be empty for a new import.', 'Pod access must allow reading and writing.', 'Preview expired. Test the import again.', 'Import changed since the preview. Open it again.', 'A preview is already running. Please wait.', 'Too many previews. Please try again shortly.', 'Import target is outside its Pod namespace.', 'Invalid import owner.', 'Invalid import target.', 'Invalid import name.', 'Invalid import action.', 'Preview failed. Check the source, credentials and Pod access.'];
+export const EDITOR_ERRORS = [...AQ_MESH_ERRORS, ...GZIP_ERRORS, ...OBSERVATION_ERRORS, 'Invalid climate station response.', 'Climate sources are unavailable. Existing data was retained.', 'Import is not accessible.', 'Import is running. Try again after completion.', 'Invalid import settings.', 'Invalid import schedule.', 'Invalid source settings.', 'Select between 1 and 25 counters.', 'Invalid or duplicate counter.', 'Source URL must use the supported provider without credentials.', 'Unsupported Solid login provider.', 'Enter the Solid client ID and client secret.', 'Enter the source API key.', 'Import credential owner differs.', 'Existing owner, template and target folder must be preserved.', 'Existing counter filenames must be preserved.', 'Existing output names must be preserved. Create a separate import for a new location.', 'Choose a separate target folder for this import.', 'Target folder must be empty for a new import.', 'Pod access must allow reading and writing.', 'Preview expired. Test the import again.', 'Import changed since the preview. Open it again.', 'A preview is already running. Please wait.', 'Too many previews. Please try again shortly.', 'Import target is outside its Pod namespace.', 'Invalid import owner.', 'Invalid import target.', 'Invalid import name.', 'Invalid import action.', 'Preview failed. Check the source, credentials and Pod access.'];
 function safeError(error) {
   return EDITOR_ERRORS.includes(error?.message) || /^Source returned HTTP \d+\.$/.test(error?.message || '') ? error.message : 'Preview failed. Check the source, credentials and Pod access.';
 }
@@ -224,6 +226,11 @@ export class ImportEditor {
           if (!canWrite(response)) throw Error('Pod access must allow reading and writing.');
           previous = await boundedRead(response);
         }
+        if (operation.compression === 'gzip') {
+          const packed = await fetcher(url + '.gz', { headers: { Accept: 'application/gzip, application/x-gzip, application/octet-stream' } });
+          if (packed.ok) await decodeHistory(await boundedRead(packed));
+          else if (packed.status !== 404) throw Error('Pod access must allow reading and writing.');
+        }
         let sample, added = operation.addedRecords, records;
         if (operation.op === 'append') {
           const merged = mergeHistory(previous ? JSON.parse(previous) : [], operation.rows, operation.timestampFields, operation.keyFields, { allowHistorical: operation.allowHistorical === true });
@@ -240,6 +247,7 @@ export class ImportEditor {
           type: operation.type || 'application/json',
           mode: operation.op === 'append' ? 'append' : operation.mode,
           exists: response.ok,
+          ...(operation.compression === 'gzip' ? { compression: 'gzip', compressedUrl: url + '.gz', compressedPath: operation.path + '.gz' } : {}),
           ...(records === undefined ? {} : {
             records
           }),

@@ -66,7 +66,7 @@ export async function prepareClimate({ source, sourceSecret, fetcher = connectio
     } catch (error) { if (preview) throw error; warnings.push(CLIMATE_WARNINGS.backfill); }
   }
   if (!currentRows.length && !checkpoint) throw Error('Climate sources are unavailable. Existing data was retained.');
-  const plan = await planObservationWrites(podFetch, indexUrl, [...archiveRows, ...currentRows], options, { window, checkpoint,
+  const plan = await planObservationWrites(podFetch, indexUrl, [...archiveRows, ...currentRows], options, { window, checkpoint, compression: source.historyCompression || 'json',
     metadata: { stationId: 104, ...(due ? { lastBackfillAttemptAt: new Date(now).toISOString(), lastBackfillSucceeded: checkpoint } : {}), ...(checkpoint ? { lastBackfillAt: new Date(now).toISOString() } : {}) } });
   const operations = current ? [{ op: 'write', path: 'current.geojson', type: 'application/geo+json', data: Buffer.from(JSON.stringify(current, null, 2)) }, ...plan.operations] : plan.operations;
   operations.warnings = warnings;

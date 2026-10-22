@@ -1,0 +1,157 @@
+{
+  "wupper-barmen": {
+    "id": "wupper-barmen",
+    "name": "Wupperverband Barmen",
+    "latitude": 51.266086785330224,
+    "longitude": 7.204441970508674,
+    "kind": "weather",
+    "provider": "Wupperverband",
+    "locationAccuracy": "reported",
+    "portal": "SBAR",
+    "documentedSeries": {
+      "precipitation": {
+        "id": 4274,
+        "intervalSeconds": 300
+      }
+    }
+  },
+  "wupper-buchenhofen": {
+    "id": "wupper-buchenhofen",
+    "name": "Wupperverband Buchenhofen",
+    "latitude": 51.22588942857124,
+    "longitude": 7.107289470141635,
+    "kind": "weather",
+    "provider": "Wupperverband",
+    "locationAccuracy": "reported",
+    "portal": "SBUC",
+    "documentedSeries": {
+      "precipitation": {
+        "id": 4287,
+        "intervalSeconds": 300
+      }
+    }
+  },
+  "wupper-ronsdorfer-talsperre": {
+    "id": "wupper-ronsdorfer-talsperre",
+    "name": "Wupperverband Ronsdorfer Talsperre",
+    "latitude": 51.21872653594878,
+    "longitude": 7.184148868629406,
+    "kind": "weather",
+    "provider": "Wupperverband",
+    "locationAccuracy": "reported",
+    "portal": "SRO$",
+    "documentedSeries": {
+      "precipitation": {
+        "id": 4290,
+        "intervalSeconds": 300
+      }
+    }
+  },
+  "wupper-beyenburg": {
+    "id": "wupper-beyenburg",
+    "name": "Wupperverband Beyenburg",
+    "latitude": 51.24927132149757,
+    "longitude": 7.299335315965774,
+    "kind": "weather",
+    "provider": "Wupperverband",
+    "locationAccuracy": "reported",
+    "portal": "SBY$",
+    "documentedSeries": {}
+  },
+  "bundesallee": {
+    "id": "bundesallee",
+    "name": "Wetterstation Bundesallee",
+    "latitude": 51.2528963,
+    "longitude": 7.1350657,
+    "kind": "weather",
+    "provider": "Müller-BBM im Auftrag der Stadt Wuppertal",
+    "locationAccuracy": "approximate",
+    "csv": "https://www.no2-wuppertal.de/files/no2w/data/liste_3t.csv",
+    "note": "Dachstation, etwa 30 m über Grund. Kartenposition aus der Gebäudeadresse Bundesallee 30, OpenStreetMap. Halbstundenwerte werden verzögert veröffentlicht."
+  },
+  "dwd-05717-hourly": {
+    "id": "dwd-05717-hourly",
+    "name": "DWD Wuppertal-Buchenhofen",
+    "latitude": 51.2256,
+    "longitude": 7.1052,
+    "kind": "weather",
+    "provider": "Deutscher Wetterdienst",
+    "locationAccuracy": "reported",
+    "dwd": "05717"
+  },
+  "wupper-kluserbruecke": {
+    "id": "wupper-kluserbruecke",
+    "name": "Wupper Kluserbrücke",
+    "latitude": 51.255604411256094,
+    "longitude": 7.1585561790741625,
+    "kind": "water",
+    "provider": "Wupperverband",
+    "locationAccuracy": "reported",
+    "documentedSeries": {
+      "water_level": {
+        "id": 58
+      },
+      "discharge": {
+        "id": 8
+      },
+      "water_temperature": {
+        "id": 1017
+      }
+    },
+    "portal": "SKLU"
+  },
+  "wupper-laaken": {
+    "id": "wupper-laaken",
+    "name": "Wupper Laaken",
+    "latitude": 51.25486765207923,
+    "longitude": 7.235787738166232,
+    "kind": "water",
+    "provider": "Wupperverband",
+    "locationAccuracy": "reported",
+    "documentedSeries": {
+      "water_level": {
+        "id": 60
+      },
+      "discharge": {
+        "id": 10
+      }
+    },
+    "portal": "SLAA"
+  },
+  "wupper-leimbach": {
+    "id": "wupper-leimbach",
+    "name": "Leimbach",
+    "latitude": 51.28109889055893,
+    "longitude": 7.191461179034734,
+    "kind": "water",
+    "provider": "Wupperverband",
+    "locationAccuracy": "reported",
+    "documentedSeries": {
+      "water_level": {
+        "id": 1012
+      },
+      "discharge": {
+        "id": 1006
+      }
+    },
+    "portal": "SLEI"
+  },
+  "wupper-beyenburg-auslass": {
+    "id": "wupper-beyenburg-auslass",
+    "name": "Wupper Beyenburg Auslass",
+    "latitude": 51.250316946833195,
+    "longitude": 7.294208377627293,
+    "kind": "water",
+    "provider": "Wupperverband",
+    "locationAccuracy": "reported",
+    "documentedSeries": {
+      "water_level": {
+        "id": 49
+      },
+      "discharge": {
+        "id": 1
+      }
+    },
+    "portal": "SBEY"
+  }
+}

@@ -125,7 +125,7 @@ export async function prepareBicycle({ source, sourceSecret, podFetch, targetBas
     added += merged.added;
     // Re-merge with the latest resource during conditional writes, retaining all
     // concurrent additions. The state resource is written only after all arrays.
-    operations.push({ op: 'append', path: file, rows: incoming, timestampFields: ['measured_at'], keyFields: ['id'], allowHistorical: true });
+    operations.push({ op: 'append', path: file, rows: incoming, timestampFields: ['measured_at'], keyFields: ['id'], allowHistorical: true, ...(source.historyCompression === 'gzip' ? { compression: 'gzip' } : {}) });
     progress.push({ deviceId: device.id, liveUntil: checkpoint.liveUntil, historyCheckedFrom: checkpoint.backfillBefore, historyStart: checkpoint.historyStart, backfillPending: time(checkpoint.backfillBefore) > time(checkpoint.historyStart) || Boolean(checkpoint.historyPage), livePending: Boolean(checkpoint.livePage) || time(checkpoint.liveUntil) < nowMs });
   }
   state.updatedAt = iso(nowMs);

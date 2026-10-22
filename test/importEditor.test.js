@@ -105,8 +105,8 @@ async function finish(f, draft = f.draft, actor = owner, adminFlag = false, id) 
   await f.editor.previews.get(p.id).task;
   return f.editor.read(p.id, actor, adminFlag);
 }
-test('all ten templates validate their legacy defaults and reject unsupported source settings', () => {
-  assert.equal(importTemplates().length, 10);
+test('all twelve templates validate their defaults and reject unsupported source settings', () => {
+  assert.equal(importTemplates().length, 12);
   for (const template of importTemplates()) assert.doesNotThrow(() => validateSource(template.id));
   assert.throws(() => validateSource('udsp', {
     sourceUrl: 'http://127.0.0.1/private'

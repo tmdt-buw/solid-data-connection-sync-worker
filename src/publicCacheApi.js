@@ -21,7 +21,7 @@ export function registerPublicCacheRoutes(app, scheduler, { version, allowedOrig
     ...scheduler.getHealth() }));
   get("/public-cache/monitoring", async (req, res) => {
     if (typeof req.query.source !== "string") return res.status(400).json({ error: "source must be a single URL." });
-    if (!scheduler.sources.includes(req.query.source)) return res.status(404).json({ error: "Source is not configured." });
+    if (!(scheduler.monitoringSource ? scheduler.monitoringSource(req.query.source) : scheduler.sources.includes(req.query.source))) return res.status(404).json({ error: "Source is not configured." });
     const doc = scheduler.getMonitoring(req.query.source);
     if (!doc) return res.status(503).json({ error: "Public source cache is not ready." });
     res.set({ "X-Cache-Updated-At": doc.updatedAt, "Access-Control-Expose-Headers": "X-Cache-Updated-At" });
@@ -32,6 +32,35 @@ export function registerPublicCacheRoutes(app, scheduler, { version, allowedOrig
     try {
       return res.type("application/json").send(await decompress(doc.compressedBody));
     } catch { return res.status(503).json({ error: "Public source cache is not ready." }); }
+  });
+  get("/public-cache/environmental-sources", async (req,res)=>{
+    if(typeof req.query.registry!=="string"||(req.query.source!==undefined&&typeof req.query.source!=="string"))return res.status(400).json({error:"Invalid registry or source."});
+    const key=req.query.registry.replace(/\/+$/,"")+"/";
+    if(!scheduler.registries.some(r=>r.url.replace(/\/+$/,"")+"/"===key))return res.status(404).json({error:"Registry is not configured."});
+    const snapshot=scheduler.getEnvironmentalSources(key);
+    if(!snapshot)return res.status(503).json({error:"Catalog source cache is not ready."});
+    if(req.query.source===undefined)return res.json({schemaVersion:2,registryUrl:key,updatedAt:snapshot.updatedAt,sources:snapshot.sources.map(s=>({...s,available:snapshot.documents.has(s.sourceUrl)}))});
+    try {
+      const doc=await scheduler.getEnvironmentalFile(key,req.query.source);
+      if(!doc)return res.status(404).json({error:"File is not available in this registry catalog."});
+      res.set('X-Source-URL',doc.downloadUrl);res.vary('Accept-Encoding');
+      if(req.acceptsEncodings('gzip','identity')==='gzip')return res.type(doc.contentType).set('Content-Encoding','gzip').send(doc.compressedBody);
+      return res.type(doc.contentType).send(await decompress(doc.compressedBody));
+    } catch { return res.status(503).json({error:"Catalog file is currently unavailable."}); }
+  });
+  get("/public-cache/environmental", async (req, res) => {
+    if (typeof req.query.registry !== "string" || (req.query.source !== undefined && typeof req.query.source !== "string")) return res.status(400).json({ error: "Invalid registry or source." });
+    const key = req.query.registry.replace(/\/+$/, "") + "/";
+    if (!scheduler.registries.some(r => r.url.replace(/\/+$/, "") + "/" === key)) return res.status(404).json({ error: "Registry is not configured." });
+    const snapshot = scheduler.getEnvironmental(key);
+    if (!snapshot) return res.status(503).json({ error: "Environmental catalog cache is not ready." });
+    if (req.query.source === undefined) return res.json({ schemaVersion: 1, registryUrl: key, updatedAt: snapshot.updatedAt,
+      sources: snapshot.sources.map(s => ({ ...s, available: snapshot.documents.has(s.sourceUrl) })) });
+    const doc = snapshot.documents.get(req.query.source);
+    if (!doc) return res.status(404).json({ error: "Source is not publicly available in this registry." });
+    res.vary("Accept-Encoding");
+    if (req.acceptsEncodings("gzip", "identity") === "gzip") return res.type("application/json").set("Content-Encoding", "gzip").send(doc.compressedBody);
+    return res.type("application/json").send(await decompress(doc.compressedBody));
   });
   get("/public-cache/catalog", (req, res) => {
     if (typeof req.query.registry !== "string" ||

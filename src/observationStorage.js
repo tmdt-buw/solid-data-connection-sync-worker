@@ -13,7 +13,7 @@ export async function observationState(fetcher, indexUrl, options) {
   if (saved.value && saved.value.signature !== schemaSignature(options)) throw Error(OBSERVATION_ERRORS[4]);
   return saved;
 }
-export async function planObservationWrites(fetcher, indexUrl, records, options, { window = null, checkpoint = true, metadata = {} } = {}) {
+export async function planObservationWrites(fetcher, indexUrl, records, options, { window = null, checkpoint = true, metadata = {}, compression = 'json' } = {}) {
   const saved = await observationState(fetcher, indexUrl, options), base = new URL('.', indexUrl).href, name = indexUrl.slice(base.length);
   if (!/^[a-zA-Z0-9_.-]+$/.test(name)) throw Error('Invalid import target.');
   if (!Array.isArray(records) || records.length > 50000) throw Error(OBSERVATION_ERRORS[3]);
@@ -24,13 +24,21 @@ export async function planObservationWrites(fetcher, indexUrl, records, options,
     groups.get(day).push(record);
   }
   const days = new Map((saved.value?.days || []).map(d => [d.date, d])), operations = [];
+  if (saved.value?.historyCompression === 'gzip' && compression !== 'gzip') throw Error('Gzip history cannot be disabled while existing readers use it.');
+  // Migrate/repair every indexed day, even if the source has no new readings.
+  if (compression === 'gzip') for (const [day, entry] of days) {
+    if (entry.file !== name + '.day-' + day + '.json') throw Error(OBSERVATION_ERRORS[5]);
+    if (!groups.has(day)) groups.set(day, []);
+  }
   for (const [day, incoming] of groups) {
     const path = name + '.day-' + day + '.json', prior = await readObservationDocument(fetcher, base + path);
     const merged = mergeObservations(prior.raw === null ? [] : prior.value, incoming, options);
-    days.set(day, { date: day, file: path, records: merged.rows.length });
-    if (merged.added) operations.push({ op: 'write', path, type: 'application/json', mode: 'append', data: Buffer.from(JSON.stringify(merged.rows, null, 2)), expectedHash: prior.raw ? hash(prior.raw) : null, addedRecords: merged.added });
+    if (days.has(day) && prior.raw === null) throw Error(OBSERVATION_ERRORS[5]);
+    days.set(day, { date: day, file: path, records: merged.rows.length, ...(compression === 'gzip' ? { compressedFile: path + '.gz', compression: 'gzip' } : {}) });
+    if (merged.added || compression === 'gzip') operations.push({ op: 'write', path, type: 'application/json', mode: 'append', data: merged.added || !prior.raw ? Buffer.from(JSON.stringify(merged.rows, null, 2)) : prior.raw, expectedHash: prior.raw ? hash(prior.raw) : null, addedRecords: merged.added, ...(compression === 'gzip' ? { compression: 'gzip' } : {}) });
   }
   const state = { ...saved.value, ...metadata, profile: 'Observation history', signature: schemaSignature(options), timestampPath: options.timestampPath, keyPaths: options.keyPaths, timeZone: options.timeZone, days: [...days.values()].sort((a, b) => a.date.localeCompare(b.date)) };
+  if (compression === 'gzip') state.historyCompression = 'gzip';
   if (window) {
     state.startedFrom = saved.value?.startedFrom || window.startedFrom;
     state.coveredUntil = checkpoint ? window.to : saved.value?.coveredUntil || null;
