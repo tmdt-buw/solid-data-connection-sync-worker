@@ -38,7 +38,7 @@ test("public catalog caches RDF metadata with original bases, never private dist
   const result = await loadPublicCatalog(registry, readDocument);
   assert.equal(result.status, "partial");
   assert.equal(result.discoveryComplete, true);
-  assert.deepEqual(result.members, [{ webId, catalogUrl: `${root}#it` }]);
+  assert.deepEqual(result.members, [{ webId, catalogUrl: `${root}#it`, podRoot: pod }]);
   assert.deepEqual(result.documents.map((d) => d.url).sort(), [root, dataset].sort());
   assert.ok(calls.some((c) => c.url === restricted));
   assert.ok(!calls.some((c) => c.url === `${pod}private-health.json`));

@@ -1,3 +1,4 @@
+import { registerPublicDataRoutes } from './publicDataApi.js';
 import { ManagedImports, registerImportRoutes } from './managedImports.js';
 import { StreamStore } from './streamStore.js';
 import { StreamSupervisor } from './streamSupervisor.js';
@@ -46,6 +47,7 @@ function checkOrigin(req, res, next) {
 
 registerSharedEnvironmentalScenarioRoute(app, environmentalScenarioScheduler, config.allowedOrigins);
 registerPublicCacheRoutes(app, publicCacheScheduler, { version, allowedOrigins: config.allowedOrigins });
+registerPublicDataRoutes(app, publicCacheScheduler, { allowedOrigins: config.allowedOrigins });
 app.use(checkOrigin);
 app.use((req, res, next) => {
   if (config.readOnly && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {

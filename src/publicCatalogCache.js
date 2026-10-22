@@ -81,12 +81,12 @@ export async function loadPublicCatalog(registry, readDocument, { signal,
     try {
       const { podRoot, catalogResourceUrl } = await discoverMemberResources(webId, publicFetch);
       if (!isStatisticsUrlWithinBase(catalogResourceUrl, podRoot)) throw new Error("Invalid catalog reference.");
-      member = { webId, catalogUrl: catalogResourceUrl };
+      member = { webId, catalogUrl: catalogResourceUrl, podRoot };
       const catalog = await getSolidDataset(documentUrl(catalogResourceUrl), { fetch: publicFetch });
       const root = getThing(catalog, catalogResourceUrl);
       if (!root) throw new Error("Catalog subject is missing.");
       await retain(documentUrl(catalogResourceUrl));
-      const refs = [...new Set([...getUrlAll(root, `${DCAT}dataset`), ...getUrlAll(root, `${DCAT}datasetSeries`), ...getUrlAll(root, `${DCAT}record`)])];
+      const refs = [...new Set([...getUrlAll(root, `${DCAT}dataset`), ...getUrlAll(root, `${DCAT}datasetSeries`), ...getUrlAll(root, `${DCAT}record`), ...getUrlAll(root, `${DCAT}service`)])];
       if (refs.length > maxDocuments) failures++;
       // Outer member concurrency bounds total open requests; no nested fan-out.
       const visited = new Set();

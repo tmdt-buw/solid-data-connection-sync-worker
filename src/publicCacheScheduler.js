@@ -1,3 +1,4 @@
+import { readPublicCatalogDocument } from './publicCatalogRead.js';
 import {discoverEnvironmentalSources, resolveEnvironmentalSource, readEnvironmentalSource} from './environmentalSources.js';
 import { environmentalCatalogSources } from './environmentalCatalog.js';
 import { randomUUID } from "node:crypto";
@@ -90,7 +91,7 @@ export class PublicCacheScheduler {
       const sharedRead = (url, options) => {
         if (!reads.has(url)) {
           if (reads.size >= 10000 || readBytes >= 64 * 1024 * 1024) throw new Error("Public catalog refresh limit exceeded.");
-          reads.set(url, Promise.resolve().then(() => this.readDocument(url, options)).then((doc) => {
+          reads.set(url, Promise.resolve().then(() => readPublicCatalogDocument(this.readDocument, url, options)).then((doc) => {
             readBytes += Buffer.byteLength(doc.body);
             if (readBytes > 64 * 1024 * 1024) throw new Error("Public catalog refresh limit exceeded.");
             return doc;
