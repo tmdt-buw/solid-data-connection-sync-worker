@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ImportStore, ManagedImports, registerImportRoutes } from '../src/managedImports.js';
+import { ImportStore, ManagedImports } from '../src/managedImports.js';
 import { ImportEditor } from '../src/importEditor.js';
 import { validateSource, importTemplates } from '../src/importTemplates.js';
 import { prepareImport } from '../src/importRunner.js';

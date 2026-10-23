@@ -7,13 +7,11 @@ import { appendHistory } from "./connectionHistory.js";
 import { saveOriginalPayloads } from "./connectionPayloads.js";
 import { config } from "./config.js";
 import {
-  addStringNoLocale,
   addUrl,
   createContainerAt,
   createSolidDataset,
   createThing,
   getContainedResourceUrlAll,
-  getDatetime,
   getSolidDataset,
   getStringNoLocale,
   getStringNoLocaleAll,
@@ -490,49 +488,6 @@ const setOptionalDatetime = (thing, predicate, value) => {
   if (Number.isNaN(date.getTime())) return thing;
   return setDatetime(thing, predicate, date);
 };
-
-async function loadSolidSyncJsonDocument(documentUrl, fetch) {
-  const response = await fetch(documentUrl, {
-    method: "GET",
-    headers: { Accept: "application/json" },
-  });
-
-  if (response.status === 404 || response.status === 204) return null;
-  if (!response.ok) {
-    throw new Error(`Solid Sync JSON could not be loaded (${response.status}).`);
-  }
-
-  const body = await response.text();
-  if (!body.trim()) return null;
-  return JSON.parse(body);
-}
-
-async function putSolidSyncJsonDocument(documentUrl, fetch, payload) {
-  const response = await fetch(documentUrl, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload, null, 2),
-  });
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    throw new Error(
-      body
-        ? `Solid Sync JSON could not be saved (${response.status}): ${body}`
-        : `Solid Sync JSON could not be saved (${response.status}).`
-    );
-  }
-}
-
-function extractSolidSyncEntries(existing) {
-  return Array.isArray(existing?.entries) ? [...existing.entries] : [];
-}
-
-function extractCustomApiEntries(existing) {
-  if (!existing) return [];
-  if (Array.isArray(existing?.entries)) return [...existing.entries];
-  return [];
-}
 
 function getResourcePathForDocument(webId, documentUrl) {
   const podRoot = getPodRoot(webId);

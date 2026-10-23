@@ -4,7 +4,7 @@ Network, credentials and Pod writes are owned by the worker RPC host.
 
 from __future__ import annotations
 
-import argparse, base64, csv, datetime as dt, hashlib, io, json, math, mimetypes, os, re, sys, unicodedata, urllib.parse, zipfile
+import argparse, datetime as dt, hashlib, io, json, math, mimetypes, os, re, sys, unicodedata, urllib.parse, zipfile
 
 from typing import Any
 

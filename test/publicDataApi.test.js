@@ -6,7 +6,7 @@ import { readPublicHistory } from '../src/publicDataHistory.js';
 import { registerPublicDataRoutes,publicDataOpenApi } from '../src/publicDataApi.js';
 import { readPublicCatalogDocument } from '../src/publicCatalogRead.js';
 
-const registry='https://pods.example/registry/',root='https://pods.example/alice/',cat=root+'catalog/cat.ttl',record=root+'catalog/ds/weather.ttl',source=root+'public/weather.json.gz',dataset=record+'#it',dist=record+'#dist';
+const registry='https://pods.example/registry/',root='https://pods.example/alice/',cat=root+'catalog/cat.ttl',record=root+'catalog/ds/weather.ttl',source=root+'public/weather.json.gz',dist=record+'#dist';
 const prefixes='@prefix dcat:<http://www.w3.org/ns/dcat#>. @prefix dct:<http://purl.org/dc/terms/>. @prefix foaf:<http://xmlns.com/foaf/0.1/>. ';
 const snapshot={revision:'catalog-1',members:[{webId:root+'profile/card#me',catalogUrl:cat+'#it'}],documents:[{url:cat,body:prefixes+`<#it> a dcat:Catalog; dcat:record <${record}>; dcat:service <${record}#service>.`},{url:record,body:prefixes+`<> a dcat:CatalogRecord;foaf:primaryTopic <#it>. <#it> a dcat:Dataset; dct:title "Weather"; dcat:distribution <#dist>. <#dist> a dcat:Distribution; dcat:downloadURL <${source}>;dcat:mediaType "application/json";dct:conformsTo <https://example.org/model>. <#service> a dcat:DataService;dct:title "Weather API";dcat:endpointURL <https://api.example/v1>;dcat:servesDataset <#it>.`}]};
 const rows=[{observedAt:'2026-10-22T00:00:00Z',station:'a',value:4},{observedAt:'2026-10-22T01:00:00Z',station:'a',value:5},{observedAt:'2026-10-22T02:00:00Z',station:'b',value:6}];

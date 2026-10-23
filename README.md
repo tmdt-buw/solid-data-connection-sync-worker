@@ -624,3 +624,10 @@ five complete events and never writes Pod data. Binary preview is hexadecimal.
 Test namespace isolation, verified Solid login, Pod URL confinement, SSRF/DNS
 checks and credential sealing also apply to streams. No existing connection or
 catalog entry is migrated when deploying this feature.
+
+## Tests
+
+`npm test` runs both the JavaScript suites and the Python provider tests. Python 3
+and timezone data are required, as in the worker image. To run one part, use
+`npm run test:js` or `npm run test:python`. `npm run check` checks every JavaScript
+source, maintenance script and test without executing imports or starting jobs.

@@ -1,6 +1,5 @@
 """Trusted recipes; all HTTP and Pod I/O goes through the worker, never a shell."""
 import base64
-import datetime as dt
 import hashlib
 import json
 from pathlib import Path

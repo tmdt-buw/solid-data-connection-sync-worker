@@ -1029,9 +1029,6 @@ export class EnvironmentalScenarioScheduler {
     const now = this.now();
     const states = new Map();
     for (const dataspaceId of dataspaceIds) {
-      const applies = (source) =>
-        !dataspaceId || source.dataspaceIds.includes(dataspaceId);
-      const sources = [...this.sources.values()].filter(applies);
       const contributions = [...this.contributions.values()].filter((entry) =>
         !dataspaceId || entry.dataspaceIds.includes(dataspaceId)
       );
