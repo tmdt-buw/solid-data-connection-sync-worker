@@ -26,7 +26,7 @@ test('archives are resolved from the declared container and exclude foreign chil
 
 import {PublicCacheScheduler} from '../src/publicCacheScheduler.js';
 import {registerPublicCacheRoutes} from '../src/publicCacheApi.js';
-import {gunzipSync} from 'node:zlib';
+import {gunzipSync,gzipSync} from 'node:zlib';
 import express from 'express';
 import {once} from 'node:events';
 const settings={enabled:true,catalogIntervalMs:300000,refreshTimeoutMs:1000};
@@ -51,6 +51,50 @@ test('archive reads deduplicate in flight and discard results when membership ch
  const a=scheduler.getEnvironmentalFile(registry,url),b=scheduler.getEnvironmentalFile(registry,url);
  assert.equal(calls,1);scheduler.environmentalSources.delete(registry);finish();
  assert.deepEqual(await Promise.all([a,b]),[null,null]);assert.equal(snapshot.documents.size,0);
+});
+test('a refresh during a shared history read revalidates the file in the new snapshot',async()=>{
+ const registry='https://registry.example/city/',url=root+'history.json';let finish,calls=0;
+ const pending=new Promise(resolve=>{finish=resolve;});
+ const scheduler=new PublicCacheScheduler({settings,registries:[],readDocument:async target=>{
+  calls++;if(calls===1)await pending;return {url:target,body:JSON.stringify([calls]),contentType:'application/json'};
+ }});
+ const snapshot=()=>({sources:[{adapter:'community-v1',files:[{url}]}],documents:new Map(),...scheduler.stamp(300000)});
+ const before=snapshot();scheduler.environmentalSources.set(registry,before);
+ const a=scheduler.getEnvironmentalFile(registry,url),b=scheduler.getEnvironmentalFile(registry,url);
+ const after=snapshot();scheduler.environmentalSources.set(registry,after);finish();
+ const results=await Promise.all([a,b]);
+ assert.equal(calls,2);assert.ok(results.every(doc=>gunzipSync(doc.compressedBody).toString()==='[2]'));
+ assert.equal(before.documents.size,0);assert.equal(after.documents.size,1);assert.equal(scheduler.environmentalReads.size,0);
+});
+test('a refreshed cached file supersedes an older in-flight result',async()=>{
+ const registry='https://registry.example/city/',url=root+'history.json';let finish,calls=0;
+ const pending=new Promise(resolve=>{finish=resolve;});
+ const scheduler=new PublicCacheScheduler({settings,registries:[],readDocument:async()=>{calls++;await pending;return {url,body:'[1]',contentType:'application/json'};}});
+ const snapshot=()=>({sources:[{adapter:'community-v1',files:[{url}]}],documents:new Map(),...scheduler.stamp(300000)});
+ scheduler.environmentalSources.set(registry,snapshot());const request=scheduler.getEnvironmentalFile(registry,url);
+ const after=snapshot(),fresh={compressedBody:gzipSync('[2]'),contentType:'application/json',downloadUrl:url};after.documents.set(url,fresh);
+ scheduler.environmentalSources.set(registry,after);finish();assert.equal(await request,fresh);assert.equal(calls,1);
+});
+test('history refresh never exposes a removed file or reuses a read after public access is denied',async()=>{
+ for(const remove of [true,false]){
+  const registry='https://registry.example/city/',url=root+'history.json';let finish,calls=0;
+  const pending=new Promise(resolve=>{finish=resolve;});
+  const scheduler=new PublicCacheScheduler({settings,registries:[],readDocument:async()=>{
+   calls++;if(calls>1)throw Object.assign(Error('Forbidden'),{status:403});await pending;return {url,body:'[1]',contentType:'application/json'};
+  }});
+  const before={sources:[{adapter:'community-v1',files:[{url}]}],documents:new Map(),...scheduler.stamp(300000)};
+  scheduler.environmentalSources.set(registry,before);const request=scheduler.getEnvironmentalFile(registry,url);
+  const after={...before,sources:remove?[]:before.sources,documents:new Map()};scheduler.environmentalSources.set(registry,after);finish();
+  if(remove)assert.equal(await request,null);else await assert.rejects(request,{status:403});
+  assert.equal(after.documents.size,0);assert.equal(before.documents.size,0);
+ }
+});
+test('continuous cache replacement remains bounded and releases the in-flight slot',async()=>{
+ const registry='https://registry.example/city/',url=root+'history.json';let calls=0;
+ const snapshot=()=>({sources:[{adapter:'community-v1',files:[{url}]}],documents:new Map(),...scheduler.stamp(300000)});
+ const scheduler=new PublicCacheScheduler({settings,registries:[],readDocument:async()=>{calls++;scheduler.environmentalSources.set(registry,snapshot());return {url,body:'[]',contentType:'application/json'};}});
+ scheduler.environmentalSources.set(registry,snapshot());
+ await assert.rejects(scheduler.getEnvironmentalFile(registry,url),/changed repeatedly/);assert.equal(calls,3);assert.equal(scheduler.environmentalReads.size,0);
 });
 test('source API returns metadata and gzip transparently but rejects unknown registry, file and writes',async()=>{
  const snapshot=make(),registry=snapshot.registryUrl;

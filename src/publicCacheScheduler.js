@@ -151,19 +151,30 @@ export class PublicCacheScheduler {
   }
 
   async getEnvironmentalFile(registry,url) {
-    const snapshot=this.getEnvironmentalSources(registry);if(!snapshot)return null;
+    let snapshot=this.getEnvironmentalSources(registry);if(!snapshot)return null;
     const source=snapshot.sources.find(s=>s.files.some(f=>f.url===url));if(!source)return null;
     if(snapshot.documents.has(url))return snapshot.documents.get(url);
     const key=registry+'\n'+url;
     if(this.environmentalReads.has(key))return this.environmentalReads.get(key);
     if(this.environmentalReads.size>=8)throw Error('History requests busy.');
     const request=(async()=>{
-      const doc=await readEnvironmentalSource(url,source,this.readDocument,AbortSignal.timeout(45000));
-      const value={compressedBody:await compress(doc.body),contentType:doc.contentType,downloadUrl:doc.url};
-      if(this.getEnvironmentalSources(registry)!==snapshot)return null;
-      const used=[...snapshot.documents.values()].reduce((n,d)=>n+d.compressedBody.length,0);
-      if(snapshot.documents.size<512&&used+value.compressedBody.length<=64*1024*1024)snapshot.documents.set(url,value);
-      return value;
+      const signal=AbortSignal.timeout(45000);
+      for(let attempt=0;attempt<3;attempt++){
+        // A refresh is not a revocation. Recheck membership and public access in
+        // the new snapshot instead of returning a false 404 or serving old data.
+        const currentSource=snapshot.sources.find(s=>s.files.some(f=>f.url===url));
+        if(!currentSource)return null;
+        if(snapshot.documents.has(url))return snapshot.documents.get(url);
+        const doc=await readEnvironmentalSource(url,currentSource,this.readDocument,signal);
+        const value={compressedBody:await compress(doc.body),contentType:doc.contentType,downloadUrl:doc.url};
+        const current=this.getEnvironmentalSources(registry);
+        if(!current)return null;
+        if(current!==snapshot){snapshot=current;continue;}
+        const used=[...snapshot.documents.values()].reduce((n,d)=>n+d.compressedBody.length,0);
+        if(snapshot.documents.size<512&&used+value.compressedBody.length<=64*1024*1024)snapshot.documents.set(url,value);
+        return value;
+      }
+      throw Error('Catalog changed repeatedly while loading history.');
     })().finally(()=>this.environmentalReads.delete(key));
     this.environmentalReads.set(key,request);return request;
   }
