@@ -12,7 +12,12 @@ const compress = promisify(gzip);
 
 export class PublicCacheScheduler {
   constructor({ settings = config.publicCache, registries = config.publicCache.registries,
-    sources = PUBLIC_MONITORING_SOURCES, readDocument = fetchPublicDocument, now = Date.now } = {}) {
+    sources = PUBLIC_MONITORING_SOURCES, readDocument = fetchPublicDocument, now = Date.now,
+    maxEnvironmentalCompressedBytes = 256 * 1024 * 1024 } = {}) {
+    if (!Number.isSafeInteger(maxEnvironmentalCompressedBytes) || maxEnvironmentalCompressedBytes <= 0 || maxEnvironmentalCompressedBytes > 256 * 1024 * 1024) {
+      throw new Error('Invalid environmental cache capacity.');
+    }
+    this.maxEnvironmentalCompressedBytes = maxEnvironmentalCompressedBytes;
     this.settings = settings;
     this.registries = registries.slice(0, 16);
     this.sources = [...new Set(sources)];
@@ -136,9 +141,15 @@ export class PublicCacheScheduler {
       if(source.error)return;
       try {
         const doc=await readEnvironmentalSource(source.sourceUrl,source,this.readDocument,signal);
-        const size=Buffer.byteLength(doc.body); if(bytes+size>256*1024*1024)throw Error('Source cache capacity exceeded.');bytes+=size;
+        const size=Buffer.byteLength(doc.body),compressedBody=await compress(doc.body);
+        // Only the compressed buffer is retained. Decoded histories remain
+        // bounded per document by readEnvironmentalSource. Reserve capacity
+        // after compression with no await between the check and insertion.
+        const nextBytes=bytes-(documents.get(source.sourceUrl)?.compressedBody.length||0)+compressedBody.length;
+        if(nextBytes>this.maxEnvironmentalCompressedBytes)throw Error('Source cache capacity exceeded.');
+        bytes=nextBytes;
         source.downloadUrl=doc.url;source.bytes=size;
-        documents.set(source.sourceUrl,{compressedBody:await compress(doc.body),contentType:doc.contentType,downloadUrl:doc.url});
+        documents.set(source.sourceUrl,{compressedBody,contentType:doc.contentType,downloadUrl:doc.url});
       } catch { source.error='unavailable'; }
     });
     if(signal.aborted)this.environmentalSources.delete(key);

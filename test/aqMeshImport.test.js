@@ -73,6 +73,29 @@ test('repeated snapshots deduplicate, but corrections and delayed attribute upda
   assert.deepEqual(result.rows.map(row=>row.entity),[original,correction,delayed]);
 });
 
+test('AQ Mesh accepts explicitly zoned provider timestamps with a space and preserves the original entity',async()=>{
+  for(const [value,expected] of [
+    ['2026-10-25 15:00:00+01:00','2026-10-25T14:00:00.000Z'],
+    ['2026-10-25 02:30:00+02:00','2026-10-25T00:30:00.000Z'],
+    ['2026-10-25 02:30:00+01:00','2026-10-25T01:30:00.000Z'],
+    ['2026-10-25 23:30:00-02:00','2026-10-26T01:30:00.000Z'],
+    ['2026-10-25 14:00:00.123456Z','2026-10-25T14:00:00.123Z']
+  ]){
+    const sample=entity();delete sample.no2.observedAt;delete sample.pm10.observedAt;
+    sample.dateObserved={type:'Property',value};sample.dateCreated={type:'Property',value:'2026-10-26 15:00:00+01:00'};
+    const before=structuredClone(sample),[op]=await prepare(sample);
+    assert.equal(op.rows[0].observedAt,expected);assert.deepEqual(sample,before);assert.deepEqual(op.rows[0].entity,before);
+    const merged=mergeHistory(op.rows,op.rows,op.timestampFields,op.keyFields,{allowHistorical:true});assert.equal(merged.added,0);
+  }
+});
+
+test('AQ Mesh never guesses a zone or normalizes an invalid calendar date into a measurement',async()=>{
+  for(const value of ['2026-10-25 02:30:00','2026-10-25T02:30:00','2026-02-30 12:00:00+01:00','2026-02-30T12:00:00Z','2026-10-25 24:00:00Z','2026-10-25 12:00:00+25:00','2026-10-25  12:00:00Z']){
+    const sample=entity();delete sample.no2.observedAt;delete sample.pm10.observedAt;sample.dateObserved={type:'Property',value};
+    await assert.rejects(prepare(sample),/no valid observation timestamp/);
+  }
+});
+
 test('invalid identities, error documents, missing measurement times and unzoned dates never produce output',async()=>{
   for(const sample of [[],null,{title:'API problem'}, {...entity(),id:'other'}, {...entity(),type:[]}]) await assert.rejects(prepare(sample),/Invalid AQ Mesh response/);
   for(const value of [null,'2026-10-21T10:00:00','not-a-date']){

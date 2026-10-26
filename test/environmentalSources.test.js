@@ -29,7 +29,43 @@ import {registerPublicCacheRoutes} from '../src/publicCacheApi.js';
 import {gunzipSync,gzipSync} from 'node:zlib';
 import express from 'express';
 import {once} from 'node:events';
+import {randomBytes} from 'node:crypto';
 const settings={enabled:true,catalogIntervalMs:300000,refreshTimeoutMs:1000};
+function multipleSources(count) {
+ const snapshot=make(),prototype=snapshot.documents[1];
+ snapshot.documents[0].body=prefixes+`<#it> a dcat:Catalog; dcat:dataset ${Array.from({length:count},(_,i)=>`<${record}-${i}#it>`).join(', ')}.`;
+ snapshot.documents.splice(1,1,...Array.from({length:count},(_,i)=>({url:record+'-'+i,body:prototype.body.replace(root+'public/a.json',root+'public/source-'+i+'.json')})));
+ return snapshot;
+}
+test('compressed source cache retains histories whose combined decoded size exceeds its storage budget',async()=>{
+ const snapshot=multipleSources(5),body=JSON.stringify([{value:'retained history'.repeat(1024)}]);
+ const budget=1024,calls=[];
+ assert.ok(Buffer.byteLength(body)*5>budget);assert.ok(gzipSync(body).length*5<budget);
+ const scheduler=new PublicCacheScheduler({settings,registries:[],maxEnvironmentalCompressedBytes:budget,readDocument:async(url,options)=>{
+  calls.push({url,options});return {url,body,contentType:'application/json'};
+ }});
+ await scheduler.refreshEnvironmentalSources(snapshot.registryUrl,snapshot,new AbortController().signal);
+ const cached=scheduler.getEnvironmentalSources(snapshot.registryUrl);
+ assert.equal(cached.documents.size,5);assert.ok(cached.sources.every(s=>!s.error&&s.bytes===Buffer.byteLength(body)));
+ for(const doc of cached.documents.values())assert.equal(gunzipSync(doc.compressedBody).toString(),body);
+ assert.ok(calls.every(({url,options})=>url.endsWith('.json.gz')&&options.maxBytes===32*1024*1024&&options.maxDecodedBytes===128*1024*1024));
+});
+test('parallel source compression cannot exceed the actual stored-byte budget',async()=>{
+ const snapshot=multipleSources(3),body=JSON.stringify([{value:randomBytes(4096).toString('hex')}]);
+ const budget=gzipSync(body).length*2;
+ const scheduler=new PublicCacheScheduler({settings,registries:[],maxEnvironmentalCompressedBytes:budget,readDocument:async url=>({url,body,contentType:'application/json'})});
+ await scheduler.refreshEnvironmentalSources(snapshot.registryUrl,snapshot,new AbortController().signal);
+ const cached=scheduler.getEnvironmentalSources(snapshot.registryUrl);
+ assert.equal(cached.documents.size,2);assert.equal(cached.sources.filter(s=>s.error==='unavailable').length,1);
+ assert.equal([...cached.documents.values()].reduce((total,doc)=>total+doc.compressedBody.length,0),budget);
+});
+test('source storage accounts for gzip overhead and rejects an invalid capacity',async()=>{
+ const snapshot=make(),body='[]';
+ const scheduler=new PublicCacheScheduler({settings,registries:[],maxEnvironmentalCompressedBytes:gzipSync(body).length-1,readDocument:async url=>({url,body,contentType:'application/json'})});
+ await scheduler.refreshEnvironmentalSources(snapshot.registryUrl,snapshot,new AbortController().signal);
+ assert.equal(scheduler.getEnvironmentalSources(snapshot.registryUrl).documents.size,0);
+ for(const capacity of [0,-1,NaN,Infinity,1.5,256*1024*1024+1])assert.throws(()=>new PublicCacheScheduler({maxEnvironmentalCompressedBytes:capacity}),/capacity/);
+});
 test('source snapshots isolate registries, remove revoked data and expire',async()=>{
  let now=1000,denied=false;const snapshot=make();
  const scheduler=new PublicCacheScheduler({settings,registries:[],now:()=>now,readDocument:async url=>{if(denied)throw Object.assign(Error(),{status:403});return {url,body:'[{"value":12}]',contentType:'application/json'};}});
