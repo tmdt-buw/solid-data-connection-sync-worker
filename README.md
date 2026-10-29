@@ -631,3 +631,7 @@ catalog entry is migrated when deploying this feature.
 and timezone data are required, as in the worker image. To run one part, use
 `npm run test:js` or `npm run test:python`. `npm run check` checks every JavaScript
 source, maintenance script and test without executing imports or starting jobs.
+
+### Folder relocation coordination
+
+Authenticated `/participants/relocations` calls coordinate Data Manager folder renames. A durable row in `managed-imports.sqlite.resource_moves` gates all writes for the authenticated owner while the browser copies and verifies resources. `begin` rejects active periodic/managed jobs and drains streams; unflushed frames/outbox entries prevent the move. `commit` conditionally changes only import URL settings, preserving credentials, schedules, enabled flags and historical run records. `finish` releases the gate after source cleanup. Interrupted transactions stay gated across restarts, to be resumed with the browser recovery journal. Do not delete or expire active rows to clear an error without checking the Pod and restoring/completing the recorded operation. Test relocation is restricted to the Test connection namespace.

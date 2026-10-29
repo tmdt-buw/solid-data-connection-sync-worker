@@ -95,6 +95,7 @@ export class ImportStore {
   }
   update(id, webId, changes) {
     const row = this.get(id);
+    if (this.resourceMoves?.blocked(row?.ownerWebId)) throw Error('Folder rename is in progress. Resume it in Data Manager.');
     if (!this.allowed(row, webId)) throw Error('Import is not accessible.');
     if (row.leaseUntil > Date.now()) throw Error('Import is running. Try again after completion.');
     if (Object.keys(changes).some(k => !['enabled', 'schedule'].includes(k)) || typeof changes.enabled !== 'boolean') throw Error('Invalid import settings.');
@@ -154,6 +155,7 @@ export class ManagedImports {
   } = {}) {
     if (this.running || this.stopping) throw Error('Another import is running.');
     const row = this.store.get(id);
+    if (this.resourceMoves?.blocked(row?.ownerWebId)) return;
     if (!this.store.allowed(row, actor)) throw Error('Import is not accessible.');
     validateImport(row);
     if (!row.activated || !row.enabled && !allowPaused) throw Error('Import is paused.');
@@ -300,6 +302,7 @@ export function registerImportRoutes(app, imports) {
         });
       }
       if (action === 'run') {
+        if (imports.resourceMoves?.blocked(row.ownerWebId)) return res.status(409).json({ error: 'Folder rename is in progress. Resume it in Data Manager.' });
         if (!row.activated || !row.enabled || imports.running || row.leaseUntil > Date.now()) return res.status(409).json({
           error: 'Import is paused or another import is running.'
         });

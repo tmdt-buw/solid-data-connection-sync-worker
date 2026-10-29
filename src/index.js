@@ -1,3 +1,4 @@
+import { ResourceMoves, registerResourceMoveRoutes, MOVE_BUSY } from './resourceMoves.js';
 import { registerPublicDataRoutes } from './publicDataApi.js';
 import { ManagedImports, registerImportRoutes } from './managedImports.js';
 import { StreamStore } from './streamStore.js';
@@ -25,6 +26,11 @@ const scheduler = new SyncScheduler({ store, authManager });
 const imports = new ManagedImports();
 const streamStore = new StreamStore();
 const streams = new StreamSupervisor({ participants: store, authManager, store: streamStore });
+const resourceMoves = new ResourceMoves({ imports, scheduler, streams });
+imports.resourceMoves = resourceMoves;
+imports.store.resourceMoves = resourceMoves;
+scheduler.resourceMoves = resourceMoves;
+streams.resourceMoves = resourceMoves;
 const statisticsScheduler = new StatisticsFleet({ authManager });
 const environmentalScenarioScheduler = new EnvironmentalScenarioScheduler({
   store,
@@ -32,6 +38,15 @@ const environmentalScenarioScheduler = new EnvironmentalScenarioScheduler({
 });
 const registrationSyncTimers = new Map();
 const publicCacheScheduler = new PublicCacheScheduler();
+let relocationRefresh = null;
+resourceMoves.onFinish = () => {
+  if (relocationRefresh || !publicCacheScheduler.settings.enabled) return;
+  // An already-running refresh may have read the old references. Follow it
+  // with one fresh snapshot, coalescing simultaneous completed renames.
+  relocationRefresh = Promise.resolve(publicCacheScheduler.jobs.get("catalog"))
+    .catch(() => {}).then(() => publicCacheScheduler.refreshCatalogs())
+    .catch(() => {}).finally(() => { relocationRefresh = null; });
+};
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
 const app = express();
@@ -64,7 +79,7 @@ app.get("/health", (_req, res) => {
     publicCache: publicCacheScheduler.getHealth(),
     syncIntervalMinutes,
     authMode: config.authMode,
-    dataConnection: { managedImports: true, rest: true, originalFiles: true, streaming: true, streamIntervalSeconds: config.syncTickSeconds, encryptedCredentials: true, namespace: config.connectionNamespace || "production" },
+    dataConnection: { folderRename: true, managedImports: true, rest: true, originalFiles: true, streaming: true, streamIntervalSeconds: config.syncTickSeconds, encryptedCredentials: true, namespace: config.connectionNamespace || "production" },
     workerWebId: config.workerWebId,
     environmentalScenario: {
       enabled: config.environmentalScenario.enabled,
@@ -99,6 +114,11 @@ app.get("/statistics/health", (_req, res) => {
 app.use("/participants", createParticipantAuthorization());
 registerConnectionRoutes(app);
 registerImportRoutes(app, imports);
+registerResourceMoveRoutes(app, resourceMoves);
+app.use("/participants", (req, res, next) => {
+  if (req.method !== "GET" && resourceMoves.blocked(req.authenticatedWebId)) return res.status(409).json({ error: MOVE_BUSY });
+  next();
+});
 
 app.post("/participants", (req, res) => {
   const webId = String(req.body?.webId || "").trim();

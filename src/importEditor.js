@@ -17,7 +17,7 @@ const normalizedIssuer = value => {
   if (u.protocol !== 'https:' || u.username || u.password || u.search || u.hash || u.port) throw Error('Unsupported Solid login provider.');
   return u.href.replace(/\/$/, '');
 };
-export const EDITOR_ERRORS = [...AQ_MESH_ERRORS, ...GZIP_ERRORS, ...OBSERVATION_ERRORS, 'Invalid climate station response.', 'Climate sources are unavailable. Existing data was retained.', 'Import is not accessible.', 'Import is running. Try again after completion.', 'Invalid import settings.', 'Invalid import schedule.', 'Invalid source settings.', 'Select between 1 and 25 counters.', 'Invalid or duplicate counter.', 'Source URL must use the supported provider without credentials.', 'Unsupported Solid login provider.', 'Enter the Solid client ID and client secret.', 'Enter the source API key.', 'Import credential owner differs.', 'Existing owner, template and target folder must be preserved.', 'Existing counter filenames must be preserved.', 'Existing output names must be preserved. Create a separate import for a new location.', 'Choose a separate target folder for this import.', 'Target folder must be empty for a new import.', 'Pod access must allow reading and writing.', 'Preview expired. Test the import again.', 'Import changed since the preview. Open it again.', 'A preview is already running. Please wait.', 'Too many previews. Please try again shortly.', 'Import target is outside its Pod namespace.', 'Invalid import owner.', 'Invalid import target.', 'Invalid import name.', 'Invalid import action.', 'Preview failed. Check the source, credentials and Pod access.'];
+export const EDITOR_ERRORS = [...AQ_MESH_ERRORS, ...GZIP_ERRORS, ...OBSERVATION_ERRORS, 'Invalid climate station response.', 'Climate sources are unavailable. Existing data was retained.', 'Import is not accessible.', 'Import is running. Try again after completion.', 'Invalid import settings.', 'Folder rename is in progress. Resume it in Data Manager.', 'Invalid import schedule.', 'Invalid source settings.', 'Select between 1 and 25 counters.', 'Invalid or duplicate counter.', 'Source URL must use the supported provider without credentials.', 'Unsupported Solid login provider.', 'Enter the Solid client ID and client secret.', 'Enter the source API key.', 'Import credential owner differs.', 'Existing owner, template and target folder must be preserved.', 'Existing counter filenames must be preserved.', 'Existing output names must be preserved. Create a separate import for a new location.', 'Choose a separate target folder for this import.', 'Target folder must be empty for a new import.', 'Pod access must allow reading and writing.', 'Preview expired. Test the import again.', 'Import changed since the preview. Open it again.', 'A preview is already running. Please wait.', 'Too many previews. Please try again shortly.', 'Import target is outside its Pod namespace.', 'Invalid import owner.', 'Invalid import target.', 'Invalid import name.', 'Invalid import action.', 'Preview failed. Check the source, credentials and Pod access.'];
 function safeError(error) {
   return EDITOR_ERRORS.includes(error?.message) || /^Source returned HTTP \d+\.$/.test(error?.message || '') ? error.message : 'Preview failed. Check the source, credentials and Pod access.';
 }
@@ -72,6 +72,7 @@ export class ImportEditor {
   candidate(id, input, actor, admin) {
     if (!input || typeof input !== 'object' || Object.keys(input).some(k => !['name', 'provider', 'ownerWebId', 'targetBase', 'source', 'credentials', 'credentialImportId', 'schedule', 'enabled'].includes(k))) throw Error('Invalid import settings.');
     const old = id ? this.store.get(id) : null;
+    if (this.imports.resourceMoves?.blocked(old?.ownerWebId || input.ownerWebId)) throw Error('Folder rename is in progress. Resume it in Data Manager.');
     if (id) this.authorize(old, actor, admin);
     if (old?.leaseUntil > this.now()) throw Error('Import is running. Try again after completion.');
     const row = {
@@ -272,8 +273,10 @@ export class ImportEditor {
     }
   }
   save(id, actor, admin) {
+    if (this.imports.resourceMoves?.blocked(actor)) throw Error('Folder rename is in progress. Resume it in Data Manager.');
     const result = this.read(id, actor, admin),
       p = this.previews.get(id);
+    if (this.imports.resourceMoves?.blocked(p.row.ownerWebId)) throw Error('Folder rename is in progress. Resume it in Data Manager.');
     if (result.status !== 'success') throw Error('Preview expired. Test the import again.');
     const save = this.store.db.transaction(() => {
       const old = this.store.get(p.row.id);

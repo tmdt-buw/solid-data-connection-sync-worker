@@ -39,7 +39,7 @@ export class StreamSupervisor {
     for (const participant of participants) await this.reconcileOne(participant.webId).catch(() => {});
   }
   reconcileOne(webId) {
-    if (this.closing) return Promise.resolve();
+    if (this.closing || this.resourceMoves?.blocked(webId)) return Promise.resolve();
     if (this.locks.has(webId)) return this.locks.get(webId);
     const promise = this.reconcileParticipant(webId).finally(() => this.locks.delete(webId));
     this.locks.set(webId, promise);
@@ -69,7 +69,7 @@ export class StreamSupervisor {
       this.jobs.delete(key);
     }
     for (const connection of active) {
-      if (this.closing || !this.participants.getParticipant(webId)?.enabled) return;
+      if (this.closing || this.resourceMoves?.blocked(webId) || !this.participants.getParticipant(webId)?.enabled) return;
       const key = streamKey(webId, connection.id);
       const fingerprint = createHash('sha256').update(JSON.stringify(connection)).digest('hex');
       const old = this.jobs.get(key);

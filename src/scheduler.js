@@ -47,6 +47,7 @@ export class SyncScheduler {
   }
 
   async runOne(webId) {
+    if (this.resourceMoves?.blocked(webId)) return;
     const participant = this.store.getParticipant(webId);
     if (!participant || !participant.enabled) {
       throw new Error("Participant is not registered or disabled.");
