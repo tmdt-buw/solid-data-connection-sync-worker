@@ -1,65 +1,52 @@
 # Solid Data Connection Sync Worker
 
-Central background worker for Solid Dataspace data connections.
+Background service for Solid Dataspace connections and managed imports. It runs independently of the browser, reads authorized connection definitions, retrieves source data and writes the configured Pod representations. It also maintains public catalog/source caches, exposes a public Pod-data query API and optionally processes statistics and City Tours donations.
 
-The worker runs independently from the browser. It reads Home Assistant and
-Custom API connection settings from each participant's Solid Pod and writes
-selected data snapshots back to the configured Pod document every ten minutes.
+## Run with Solid Dataspace
 
-## Runtime
+Use the [central local setup](https://github.com/hoelk-f/solid-dataspace/blob/main/LOCAL_DEVELOPMENT.md) for a complete working environment. It provides the gateway, request-signing key, encrypted state, namespace and frontend routes. Published images and source development are both supported. The local worker is separate from the server workers.
 
-Required service credentials:
+The managed deployment has one worker/state set in production and another in live Test. Production profiles share their environment's services; there is no requirement to run five old stacks or a separate Portainer worker. Shared Test managed imports remain paused until explicitly activated for a controlled test. Namespace isolation alone does not isolate two developers using the same Pod and target.
 
-- `WORKER_WEBID`
-- `WORKER_OIDC_ISSUER`
-- `WORKER_CLIENT_ID`
-- `WORKER_CLIENT_SECRET`
+## Runtime and credentials
 
-The Solid Dataspace Manager grants this service WebID access to each
-participant's `connections/` container during onboarding or when a Home
-Assistant connection is saved.
+Use Node 22 or 24; Python 3 and timezone data are also required for the provider implementations/tests. Configure the same Solid service identity in the host and worker:
 
-## Local Run
+- `WORKER_WEBID`, `WORKER_OIDC_ISSUER`, `WORKER_CLIENT_ID`, `WORKER_CLIENT_SECRET` (the corresponding `SOLID_SYNC_WORKER_*` aliases are supported).
+- `WORKER_DB_PATH`: persistent SQLite location; the database directory also holds managed-import state.
+- `WORKER_DB_SECRET`: stable encryption key for stored credentials. Retain it with database backups.
+- `WORKER_ACCESS_KEY_FILE`: gateway assertion key file for protected participant/connection routes. It is not the Solid client secret.
+- `WORKER_ALLOWED_ORIGINS`: exact supported browser origins, including local ports where appropriate.
+- `WORKER_CONNECTION_NAMESPACE`: use `test` for isolated test connection configuration.
+- `WORKER_SYNC_TICK_SECONDS`: periodic connection scheduler interval. Managed imports have their own schedules and streams have their own section intervals.
 
-```bash
-npm install
-npm start
+In Data Connection the owner explicitly authorizes access to the intended connection/data resources. A worker WebID or configured client secret alone does not bypass Pod ACLs. Browser login and service client credentials are different. No Google OAuth client or Google Fit job is automatically created by starting this worker.
+
+For isolated source development, configure a private `.env` using [.env.example](.env.example) as a variable reference, replacing placeholder credentials and keys and choosing a writable local database directory. Node does not load `.env` through `npm start` automatically:
+
+```sh
+npm ci
+node --env-file=.env src/index.js
 ```
 
-## Docker Compose
+Public health endpoints can be checked without participant authorization. Protected integration routes need the corresponding gateway/signature setup; the central local mode configures this automatically. The worker's own `docker-compose.yml` is an integration file: it references the sibling orchestration `.env` and an existing Docker network. It is not a fresh-machine quickstart.
 
-```bash
-docker compose up -d --build
-```
+On a Dataspace host, `/sync-worker/` proxies the worker. Useful read-only checks are `/health`, `/statistics/health` and `/public-cache/health`. Protected operations such as participant registration are authenticated through the gateway, not by trusting a WebID in the request body.
 
-Expose the worker API to the Solid Dataspace Manager with:
+## Connection types, managed imports and public queries
 
-```bash
-SOLID_SYNC_WORKER_API_URL=http://localhost:8080
-SOLID_SYNC_WORKER_WEBID=https://example.org/worker/profile/card#me
-```
+- Personal HTTP/REST and Home Assistant connections support scheduled reads. REST representations can be JSON, text or binary; storage modes are described below.
+- Continuous SSE, NDJSON/JSON-sequence and raw streams close storage sections at configured intervals without reopening the stream for every section.
+- [Managed imports](IMPORTS.md) cover supported public-provider recipes, previews, credentials, scheduling, gzip histories, verification, backups and Cron takeover. They are created/edited in Data Connection alongside other connection types. Provider-specific transformations are maintained code, not arbitrary uploaded scripts.
+- [Public Pod query API](PUBLIC_DATA_API.md) serves GET-only catalog-discovered public data under `/public-data/v1`. It supports bounded filtering, latest observations and JSON/CSV/NDJSON output. Restricted sources are not exposed through service credentials. An API description in the catalog does not cause the worker to call an external API.
 
-Health endpoint:
+Measurements remain in Pods. SQLite stores operational state, not the authoritative DCAT catalog. Back up operational databases, encryption/request keys and any stream outbox before moving/replacing a worker. Preserve Pod files and their access rules independently.
 
-```bash
-GET /health
-```
+## Optional City Tours donation scenario
 
-Statistics health endpoint (contains no credentials, WebIDs, or Pod paths):
+This scheduler supports the existing City Tours donation contract. It is separate from the current Explorer's curated catalog-layer API and is not automatically enabled by opening the map.
 
-```bash
-GET /statistics/health
-```
-
-Participant registration:
-
-```bash
-POST /participants
-```
-
-## Environmental Monitoring scenario
-
-The optional Environmental Monitoring scheduler reuses the worker service WebID
+The optional Urban Data Explorer scheduler reuses the worker service WebID
 and OIDC client. Every 30 seconds it discovers City Tours donors through one or
 more Dataspace registries. For each donor and new `scenarioRunId` it makes at
 most one custom `sdm:AccessRequest` for read-only access to the corresponding
@@ -100,7 +87,7 @@ URLs, member WebIDs, and other direct identifiers are never included, but this
 does not make route geometry anonymous or non-identifying. Each route is exposed
 in the Dataspace partitions recorded when access was requested. New shared
 public-display requests additionally qualify for the shared feed after approval. The
-discovery limits apply only to the Environmental Monitoring path and do not
+discovery limits apply only to the Urban Data Explorer path and do not
 change statistics registry processing.
 
 The marker is a small public JSON document:
@@ -168,7 +155,7 @@ The scope is frozen atomically with the first request in SQLite. Existing
 requests migrate to `dataspace`, including pending and already granted requests;
 restarts and registry membership changes cannot expand them. To share an old
 donation, reset the health data donation in City Tours, share it again, and
-approve its new Environmental Monitoring request. No existing Pod data or ACL
+approve its new Urban Data Explorer request. No existing Pod data or ACL
 is changed by the worker upgrade.
 
 The shared feed reads the donor-keyed contributions, not a concatenation of
@@ -375,122 +362,45 @@ local/internal host names, and private or reserved IP literals, and do not
 follow redirects. Deployments should additionally enforce DNS resolution or an
 egress allowlist to protect against DNS rebinding at the network boundary.
 
-## Shared public-data cache
+## Registry-scoped public cache
 
-The same single worker now warms public Environmental Monitoring sources and
-public catalog metadata independently of visitors. No additional worker, service
-account, database migration, or volume is needed. Do not run a second worker for
-each frontend. The existing shared tour aggregation and its consent checks are
-separate and unchanged.
-
-Defaults (also configurable in Compose):
+The environment's worker warms public catalog metadata and catalog-linked environmental files independently of visitors. Configure `PUBLIC_CACHE_REGISTRIES_JSON` with the supported registry IDs/URLs. If it is absent, the worker falls back to `STATISTICS_REGISTRIES_JSON`; statistics collection need not be enabled. Frontends select their configured profile's registry, not an arbitrary cross-profile union.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `PUBLIC_CACHE_ENABLED` | `true` | Enable background warming |
-| `PUBLIC_CACHE_MONITORING_REFRESH_SECONDS` | `3600` | Monitoring source refresh |
-| `PUBLIC_CACHE_CATALOG_REFRESH_SECONDS` | `300` | Public catalog refresh |
-| `PUBLIC_CACHE_REFRESH_TIMEOUT_SECONDS` | `120` | Bound a complete refresh |
+| `PUBLIC_CACHE_ENABLED` | `true` | Enable warming |
+| `PUBLIC_CACHE_MONITORING_REFRESH_SECONDS` | `3600` | Source refresh interval |
+| `PUBLIC_CACHE_CATALOG_REFRESH_SECONDS` | `300` | Metadata refresh interval |
+| `PUBLIC_CACHE_REFRESH_TIMEOUT_SECONDS` | `120` | Refresh deadline |
 
-Warming starts at process startup and repeats after each completed refresh;
-overlapping refreshes are coalesced. Entries expire at their configured interval
-and are not served indefinitely during upstream failures. This is a RAM cache:
-restarting clears it and triggers a new warm-up. No data is written to Pods or
-SQLite by this cache. The browser still loads on opening and once an hour while
-Environmental Monitoring stays open. Type changes do not refetch sources.
+The cache is bounded, derived in-memory state. Restarting clears it and starts a new warm-up; it does not replace Pod storage. Requests are anonymous, restricted metadata/files are not fetched with worker credentials, and failed/expired entries are not served indefinitely. The cache never grants access or changes ACLs. Public metadata can describe a restricted distribution without making that file readable.
 
-Monitoring uses the 30 fixed URLs in `src/publicMonitoringSources.js`, mirrored
-from the frontend's sensor, station, bicycle, and Open-Meteo configuration. Keep
-these lists aligned when adding a source. Full source text/history is retained,
-compressed once during warming and served with negotiated gzip. Limits are
-32 MiB per monitoring document and 128 MiB uncompressed per refresh. Synthetic
-weather generation remains an explicit browser action, outside this cache.
+Catalog discovery follows registry members, profiles, catalog roots and records. The environmental source resolver additionally follows supported, catalog-declared public distributions and history containers. New map integration should use this registry/catalog path. `src/publicMonitoringSources.js` and the older monitoring endpoint remain compatibility support, not the source list for the curated Explorer. Neither this cache nor the Explorer generates synthetic weather or enables imports.
 
-Catalog discovery uses `STATISTICS_REGISTRIES_JSON` even when statistics are
-disabled. Only the registries selected by the current catalog viewer are used.
-The crawl follows public registry entries, public WebIDs, catalog roots and
-dataset metadata, **not** `downloadURL`/`accessURL` files or ACL resources. All
-requests are anonymous: no service credentials, cookies or authorization headers.
-RDF metadata about a restricted distribution may itself be public; its access
-rights are preserved and the distribution is not fetched. Protected metadata
-remains a direct authenticated browser read. Own metadata bypasses the cache so
-edits/deletions appear immediately. Authenticated catalog roots are re-read to
-include private dataset references. Incomplete registry discovery falls back to
-the normal browser traversal rather than hiding members.
+Catalog pages contain bounded RDF documents and a revision. Clients must keep that revision across subsequent pages and restart pagination on 409, rather than combine snapshots from two refreshes. Original document URLs remain the base for relative RDF IRIs. Authenticated private reads remain outside the anonymous cache. Cache freshness is not proof that a source sensor is measuring now.
 
-Catalog limits: 16 configured registries, 256 entries per registry, 2048 metadata
-documents / 32 MiB per registry, 1 MiB per RDF document, and 64 MiB / 10000 reads
-across a refresh. Shared references are fetched once across registries. Truncated
-or unavailable parts fall back to the browser's existing access checks. Failed
-rechecks evict affected public copies; newly restricted metadata can remain
-visible until its bounded cache expiry. This does not cache private health data
-or change the tour scheduler's shorter permission/revocation interval.
+### Public endpoints
 
-The public transport accepts HTTPS only, validates the actual DNS connection
-addresses against private/reserved ranges, and refuses redirects. Client query
-parameters only select **already configured, already warmed** sources; requests
-cannot trigger an arbitrary URL fetch. GET routes permit configured
-`WORKER_ALLOWED_ORIGINS` and exact localhost/loopback origins, without credentials.
-Other worker endpoints keep their existing origin guard.
+The reverse proxy strips `/sync-worker`:
 
-### API contract (schema version 1)
-
-The reverse proxy strips `/sync-worker` from these paths:
-
-| GET path | Response |
+| GET path | Purpose |
 | --- | --- |
-| `/public-cache/health` | Worker package version, capabilities, available/total source counts, refresh intervals |
-| `/public-cache/monitoring?source=<encoded exact URL>` | Full public JSON source, `X-Cache-Updated-At`; gzip when accepted |
-| `/public-cache/catalog?registry=<encoded registry URL>` | Snapshot metadata, public member/catalog mappings, first page of RDF documents |
+| `/public-cache/health` | Capabilities, refresh status and counts |
+| `/public-cache/catalog?registry=<URL>` | Public member/catalog mapping and paged RDF metadata |
+| `/public-cache/environmental-sources?registry=<URL>` | Catalog-derived source inventory (schema version 2) |
+| `/public-cache/environmental-sources?registry=<URL>&source=<URL>` | An eligible public file declared by that registry's catalog |
+| `/public-cache/environmental?registry=<URL>` | Compatibility environmental source inventory |
+| `/public-cache/monitoring?source=<URL>` | Compatibility configured monitoring cache |
 
-Catalog responses contain `schemaVersion`, `registryUrl`, `revision`, `status`
-(`ready`/`partial`), `discoveryComplete`, `failureCount`, `updatedAt`, `expiresAt`,
-`members: [{webId,catalogUrl}]`, `documents: [{url,body,contentType}]`, and
-`nextOffset`. Pages contain at most 20 documents / approximately 2 MiB of RDF;
-subsequent pages omit members and require `offset` and the original `revision`.
-Do not mix revisions. Relative IRIs must be resolved against each original
-document URL, not the cache endpoint.
-
-Errors use `{error: string}`: 400 malformed query, 403 disallowed origin,
-404 unconfigured source/registry, 409 changed revision, 503 cold/expired cache.
-Responses are `Cache-Control: no-store`; only the worker owns the bounded cache.
-The frontend falls back to direct public reads when caching is unavailable.
-There is deliberately **no fallback** from `/environmental/scenario/shared` to
-the old dataspace-scoped endpoint, since that would expand old donation consent.
+URL-encode parameter values. Source URLs are checked against the configured registry/catalog sources; these routes are not arbitrary-URL proxies. Catalog responses include `revision`, `members`, `documents`, `nextOffset`, refresh/expiry and discovery completeness. Later pages require `offset` and the same `revision`. Errors distinguish invalid queries, unknown sources, changed revisions and temporarily unavailable cache data. Gzip transport is negotiated separately from stored `.json.gz` resources.
 
 ### Deployment and verification
 
-1. Publish the changed worker, Environmental Monitoring and catalog through the
-   normal versioning workflow; include reviewed new files. Wait for the relevant
-   image/package actions to complete. The Dataspace Manager embed must contain
-   the newly built catalog package.
-2. In the central worker's existing Compose/Portainer stack, pull and recreate
-   `solid-data-connection-sync-worker` using the new image. Preserve its `/data`
-   volume. Keep the five registries and approved browser origins configured.
-3. Update the frontend/manager images on all five instances. Each
-   `/sync-worker/*` proxy must still target that same central worker. Localhost
-   defaults to the test domain's proxy, not a separate local worker.
-4. Run this read-only check after the first warm-up, once per frontend domain:
+Publish matching worker/client versions and wait for their image/package workflows. Update the worker within the intended environment, retaining its data volume, secrets and import enabled/paused flags. Do not start a duplicate worker against the same source/target/state. Profile domains must route to their environment's worker. The current central laptop setup starts its own local worker; it does not register personal connections in the shared server worker.
 
-   ```powershell
-   node .\scripts\check-public-cache.js https://solid-dataspace-test.tmdt.info
-   ```
+Check `/sync-worker/public-cache/health` and the configured registry's catalog/source endpoints after warm-up. The existing `scripts/check-public-cache.js` is a legacy combined cache/donation check: donation-feed expectations are relevant only if that optional feature is configured. A missing optional donation feed is not evidence that the current catalog-driven map is broken.
 
-   You can also pass a complete worker base URL ending in `/sync-worker`, or run
-   `npm run cache:check-deployment -- https://solid-dataspace-test.tmdt.info`.
-   The check logs counts/status only, never donor identities or routes. A shared
-   endpoint 404 indicates an old/wrong worker image or proxy target; clicking
-   donation approval again cannot repair that. A compatible but empty shared
-   feed is a different issue: check donation state and existing shared-purpose
-   consent. Legacy scoped donations are not silently promoted; create a new
-   request through the existing donation-reset flow if needed. Reload the open
-   Monitoring view after updating/approving instead of waiting its hourly refresh.
-
-For an independently hosted frontend without a `/sync-worker` proxy, configure
-the cache base explicitly (`VITE_PUBLIC_CACHE_URL` at Monitoring build time;
-`PUBLIC_CACHE_URL` in the catalog runtime environment, exposed as
-`window._env_.PUBLIC_CACHE_URL`). Include that frontend origin in the worker
-allowlist. Both values point to a base ending in `/sync-worker/public-cache`.
+The catalog accepts `PUBLIC_CACHE_URL` for its public cache base. The current Python Explorer service uses `CATALOG_CACHE_BASE`; see its README. Legacy clients may use `VITE_PUBLIC_CACHE_URL`. Allow the actual frontend origins when they do not use a same-origin proxy. Never use a public cache to forward a protected Solid session.
 
 ## Stored gzip monitoring sources
 
@@ -501,7 +411,7 @@ Cache API response negotiation remains unchanged. Gzip source bodies are limited
 32 MiB in transit and 128 MiB after decompression (`maxOutputLength`); ordinary JSON
 keeps its 32 MiB limit. Corrupt gzip is rejected and is not cached.
 
-Deploy this worker and the updated Environmental Monitoring reader before Solid Sync
+Deploy this worker and the updated Urban Data Explorer reader before Solid Sync
 0.6.0. Monitoring prefers gzip and falls back to legacy JSON only while gzip returns
 404. Run `node --test test/publicCache.test.js test/publicDocumentDecode.test.js`.
 

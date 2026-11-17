@@ -205,9 +205,9 @@ export function buildEnvironmentalAccessRequest({
     `  dct:created "${escapeTurtleLiteral(createdAt)}"^^xsd:dateTime;`,
     '  sdm:status "pending";',
     `  sdm:requesterWebId <${workerWebId}>;`,
-    '  sdm:requesterName "Environmental Monitoring";',
+    '  sdm:requesterName "Urban Data Explorer";',
     '  sdm:applicationId "environmental-monitoring";',
-    '  sdm:applicationName "Environmental Monitoring";',
+    '  sdm:applicationName "Urban Data Explorer";',
     `  sdm:scenarioRunId "${escapeTurtleLiteral(marker.scenarioRunId)}";`,
     `  sdm:requestId "${escapeTurtleLiteral(requestId)}";`,
     "  sdm:requestedMode acl:Read;",
@@ -235,7 +235,7 @@ export function buildEnvironmentalAccessRequest({
     ? "A route and its walking or cycling statistics can become publicly visible after one WebID approves access. Direct identifiers are omitted, but the route geometry and derived statistics may describe a single person's contribution."
     : `A route becomes publicly visible after matching contributions from at least ${contributorMinimum} different WebIDs have been approved. Walking or cycling statistics appear when that activity type independently reaches the same minimum. Direct identifiers are omitted from the public response.`;
   lines.push(
-    `  sdm:message "Environmental Monitoring would like to access your donated data. With your consent, Environmental Monitoring may read your donated routes and calculated activity values and display them publicly. Your source data in your Pod remains protected. ${donationMode === "continuous" ? "This includes all activities completed in City Tours in the future until you revoke the donation. " : ""}${escapeTurtleLiteral(visibilityMessage)}";`
+    `  sdm:message "Urban Data Explorer would like to access your donated data. With your consent, Urban Data Explorer may read your donated routes and calculated activity values and display them publicly. Your source data in your Pod remains protected. ${donationMode === "continuous" ? "This includes all activities completed in City Tours in the future until you revoke the donation. " : ""}${escapeTurtleLiteral(visibilityMessage)}";`
   );
   lines.push("  .");
   return lines.join("\n");

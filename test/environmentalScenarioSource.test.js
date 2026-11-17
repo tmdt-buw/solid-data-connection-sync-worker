@@ -93,7 +93,7 @@ test("marker parser accepts reset and occurredAt compatibility", () => {
   );
 });
 
-test("access request identifies Environmental Monitoring and requests read only", () => {
+test("access request identifies Urban Data Explorer and requests read only", () => {
   const parsedMarker = parseEnvironmentalMarker(JSON.stringify(marker), {
     dataUrlPrefix: PREFIX,
   });
@@ -105,7 +105,7 @@ test("access request identifies Environmental Monitoring and requests read only"
     dataspaceIds: ["test2", "test", "test"],
   });
 
-  assert.match(turtle, /sdm:applicationName "Environmental Monitoring"/);
+  assert.match(turtle, /sdm:applicationName "Urban Data Explorer"/);
   assert.match(turtle, /sdm:requestedMode acl:Read/);
   assert.match(turtle, /sdm:purpose "completed-route-public-display"/);
   assert.match(turtle, /sdm:dataCategory "route-and-derived-activity-summary"/);

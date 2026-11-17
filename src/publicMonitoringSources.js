@@ -1,4 +1,4 @@
-// Fixed public sources mirrored from Environmental Monitoring's config files.
+// Fixed public sources mirrored from Urban Data Explorer's config files.
 // Requests cannot add arbitrary URLs to this allowlist.
 const pod = "https://solid-community-server.tmdt.info/";
 export const isImportHistorySource = url => /^https:\/\/solid-community-server\.tmdt\.info\/gesundestal\/public\/(?:sensor_[^/]+|fetch-data-bicycle\/bicycle_[^/]+)\.json$/.test(url);

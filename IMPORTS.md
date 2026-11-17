@@ -18,7 +18,7 @@ Append recipes read the existing Pod array and retain its entries, field values 
 
 Bicycle and UDSP templates default to ten-minute intervals. Existing schedules are changed explicitly through the import settings, never silently by a code update. Bicycle requests follow ELEMENT's documented `retrieve_after_id` / `retrieve_after` pagination and `after` / `before` bounds (manufacturer handbook section 19.4: https://portal.sensor-netze-bw.de/media/podio_files/ELEMENT_Handbuch_20220221.pdf). Each run uses bounded pages per counter and separate current and historical windows. `bicycle-sync-state.json` records unfinished pages and progress; it is written after all measurement arrays, with a conditional ETag and a before-image backup. A retry after a partial write deduplicates against the actual Pod data.
 
-Current retrieval advances from the last covered time with a one-hour overlap by default. Historical retrieval works backward from the original latest measurement toward the earliest existing measurement, in 24-hour windows. A new empty history starts with seven days of requested coverage. These settings are editable in the import template. Pages exceeding the per-run budget retain their exact time bounds and cursor for the next run. An empty source response means that the source supplied no measurements for that window; it does not prove that the physical sensor measured continuously. The source may no longer retain older measurements. Existing records and their URLs are never removed. Environmental Monitoring already sorts bicycle records by measurement time before display.
+Current retrieval advances from the last covered time with a one-hour overlap by default. Historical retrieval works backward from the original latest measurement toward the earliest existing measurement, in 24-hour windows. A new empty history starts with seven days of requested coverage. These settings are editable in the import template. Pages exceeding the per-run budget retain their exact time bounds and cursor for the next run. An empty source response means that the source supplied no measurements for that window; it does not prove that the physical sensor measured continuously. The source may no longer retain older measurements. Existing records and their URLs are never removed. Urban Data Explorer already sorts bicycle records by measurement time before display.
 
 Stable files are updated conditionally using strong ETags. Timestamped snapshots are create-only. Each changed resource is backed up locally before the write and fetched afterward to verify its hash. All successful HTTP statuses, including CSS's 205, are accepted. Conflicting concurrent writes are reread and merged; unresolved conflicts stop the import. A provider containing multiple files is not a distributed transaction: if a later write fails, prior verified files remain and the next run retries. Before-images under `/data/import-backups/<id>/<run>/` allow repair; the most recent seven run directories and 100 run reports per import are retained. The independent pre-migration server backup is never removed by this retention rule.
 
@@ -167,7 +167,7 @@ attribute updates are retained even at the same latest timestamp. Source errors,
 wrong entity identities and missing measurement timestamps stop preparation
 before any Pod write. Retrieval is of current snapshots; this endpoint does not
 provide backfill of observations missed between polls. This template does not
-automatically create a catalog entry or add a station to Environmental Monitoring.
+automatically create a catalog entry or add a station to Urban Data Explorer.
 A successful source/Pod preview is required before activating a prepared import.
 
 
@@ -218,7 +218,7 @@ backs up both explicit and inherited ACLs and uses conditional ACL writes. The
 operator must obtain explicit approval for public read access. A folder named
 `public` does not by itself grant access. Test staging remains private.
 
-### Registry catalog sources for Environmental Monitoring
+### Registry catalog sources for Urban Data Explorer
 
 `GET /public-cache/environmental-sources?registry=<registry-url>` returns a
 version 2 source snapshot from the selected registry's actual member catalogs.
