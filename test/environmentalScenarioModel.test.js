@@ -145,6 +145,13 @@ test("bulk scenario rejects mismatched counts, empty donations, and more than 10
   );
 });
 
+test("continuous donations include the 101st activity within the same geometry and byte budgets", () => {
+  const feature = bulkBundle().features[0];
+  const bundle = bulkBundle(Array.from({ length: 101 }, () => feature), { donationMode: "continuous" });
+  assert.equal(parseEnvironmentalScenarioBundle(JSON.stringify(bundle), {scenarioRunId: RUN_ID}).activities.length, 101);
+  assert.throws(() => parseEnvironmentalScenarioBundle(JSON.stringify(bundle), {scenarioRunId: RUN_ID, maxBytes: 100}), /invalid/i);
+});
+
 test("distance calculation does not connect MultiLineString segment gaps", () => {
   const segments = [
     [[0, 0], [0.01, 0]],

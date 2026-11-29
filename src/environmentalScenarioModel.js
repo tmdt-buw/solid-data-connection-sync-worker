@@ -261,7 +261,7 @@ export function parseEnvironmentalScenarioBundle(
       !Array.isArray(bundle.features) ||
       properties.activityCount !== bundle.features.length ||
       bundle.features.length < 1 ||
-      bundle.features.length > MAX_ACTIVITIES
+      (donationMode !== "continuous" && bundle.features.length > MAX_ACTIVITIES)
     ) {
       invalid("invalid-feature-collection-contract");
     }
