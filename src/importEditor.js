@@ -75,6 +75,7 @@ export class ImportEditor {
     if (this.imports.resourceMoves?.blocked(old?.ownerWebId || input.ownerWebId)) throw Error('Folder rename is in progress. Resume it in Data Manager.');
     if (id) this.authorize(old, actor, admin);
     if (old?.leaseUntil > this.now()) throw Error('Import is running. Try again after completion.');
+    if (input.provider === 'personal-google-health') throw Error('Google Health import creation requires dedicated authorization.');
     const row = {
       id: old?.id || 'import-' + randomUUID(),
       provider: input.provider,

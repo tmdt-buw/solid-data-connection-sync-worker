@@ -3,6 +3,8 @@ import { observationState, planObservationWrites, commitObservationPlan } from '
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
+import { StreamParser } from 'n3';
 import { appendHistory } from "./connectionHistory.js";
 import { saveOriginalPayloads } from "./connectionPayloads.js";
 import { config } from "./config.js";
@@ -353,20 +355,36 @@ export async function loadHomeAssistantConnection(
   return homeAssistantConnectionFromThing(connectionThing, webId, documentUrl);
 }
 
-export async function loadHomeAssistantConnections(webId, fetch) {
+async function listConnectionDocuments(webId, fetch, matchesFilename) {
   const containerUrl = getConnectionsContainerUrl(webId);
-  let containerDataset;
-  try {
-    containerDataset = await getSolidDataset(containerUrl, { fetch });
-  } catch (error) {
-    const status = error?.statusCode || error?.response?.status;
-    if (status === 404) return [];
-    throw error;
+  const response = await fetch(containerUrl, { headers: { Accept: "text/turtle" } });
+  if (!response.ok) {
+    if (response.body?.cancel) await response.body.cancel();
+    else response.body?.destroy?.();
+    if (response.status === 404) return [];
+    throw Object.assign(new Error(`Cannot list connection settings (HTTP ${response.status}).`), { status: response.status });
   }
+  if (response.headers.get("content-type")?.split(";", 1)[0].trim().toLowerCase() !== "text/turtle") {
+    throw new Error("Expected Turtle when listing connection settings.");
+  }
+  if (!response.body) return [];
 
-  const resourceUrls = getContainedResourceUrlAll(containerDataset).filter(
-    (url) => !url.endsWith("/") && isHomeAssistantConnectionDocumentUrl(url)
-  );
+  // A folder may also contain thousands of stream segments. Keep only direct
+  // child configuration documents, without materializing the full RDF graph.
+  const files = new Set();
+  await pipeline(response.body, new StreamParser({ baseIRI: containerUrl, format: "text/turtle" }), async (quads) => {
+    for await (const { subject, predicate, object } of quads) {
+      if (subject.value !== containerUrl || predicate.value !== LDP_CONTAINS || object.termType !== "NamedNode") continue;
+      const url = object.value;
+      if (url.startsWith(containerUrl) && !url.slice(containerUrl.length).includes("/") &&
+          matchesFilename(url) && isStatisticsUrlWithinBase(url, containerUrl)) files.add(url);
+    }
+  });
+  return [...files];
+}
+
+export async function loadHomeAssistantConnections(webId, fetch) {
+  const resourceUrls = await listConnectionDocuments(webId, fetch, isHomeAssistantConnectionDocumentUrl);
   const connections = [];
 
   for (const resourceUrl of resourceUrls) {
@@ -444,19 +462,7 @@ const customConnectionFromThing = (connectionThing, webId, documentUrl) => {
 };
 
 export async function loadCustomConnections(webId, fetch) {
-  const containerUrl = getConnectionsContainerUrl(webId);
-  let containerDataset;
-  try {
-    containerDataset = await getSolidDataset(containerUrl, { fetch });
-  } catch (error) {
-    const status = error?.statusCode || error?.response?.status;
-    if (status === 404) return [];
-    throw error;
-  }
-
-  const resourceUrls = getContainedResourceUrlAll(containerDataset).filter(
-    (url) => isStatisticsUrlWithinBase(url, containerUrl) && !url.endsWith("/") && isCustomConnectionDocumentUrl(url)
-  );
+  const resourceUrls = await listConnectionDocuments(webId, fetch, isCustomConnectionDocumentUrl);
   const connections = [];
 
   for (const resourceUrl of resourceUrls) {

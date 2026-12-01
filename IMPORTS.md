@@ -10,6 +10,12 @@ The Pod owner can manage their imports after a normal Solid login. Explicitly co
 
 Schedules use UTC: either a daily time or an interval of 10 minutes to seven days after successful completion. Failed runs retry after ten minutes. One import runs at a time; database leases also prevent duplicate workers from executing the same definition. Data preparation, transfer sizes, ZIP extraction, output count and runtime are bounded. A stopped or restarted worker retains state and retries; failures never advance the last successful import time.
 
+## Personal Google Health import
+
+City Tours can request read and write access to the three private files `stepsIntervals.ttl`, `caloriesIntervals.ttl` and `heartRateIntervals.ttl`. An explicit action starts the personal import. Opening City Tours or checking the connection leaves the current schedule and pause setting intact. The worker merges five-minute Google Health v4 rollups with the existing observations. Test writes to `connections/test/health/`, production to `health/`.
+
+Configure a Google OAuth web client on the worker with `GOOGLE_HEALTH_CLIENT_ID`, `GOOGLE_HEALTH_CLIENT_SECRET` and `GOOGLE_HEALTH_REDIRECT_URI`. Register the exact HTTPS URL ending in `/google-health/callback` for the hostname used to start authorization. Enable the Google Health API and request the read-only activity/fitness and health-metrics/measurements scopes. Set `GOOGLE_HEALTH_MANAGED_ENABLED=true` to enable imports and configure the Solid worker service identity advertised to City Tours. Google credentials belong on the worker. A local development callback can use `http://localhost:8088/google-health/callback`.
+
 ## Storage compatibility
 
 All source requests use the worker's public-address DNS-pinned transport and the recipe's exact host allowlist. Recipe transformations run in a child process with no credentials, no direct HTTP or Pod operations, and no inherited application environment. The parent prepares every output before beginning writes. The UBA source now uses `luftdaten.umweltbundesamt.de/api/air-data/v3`; target filenames remain unchanged.

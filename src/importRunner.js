@@ -7,7 +7,15 @@ import { fileURLToPath } from 'node:url';
 import { connectionFetch } from './connectionFetch.js';
 import { writeImportResource, ensureImportBase } from './importStorage.js';
 import { validateSource } from './importTemplates.js';
+
+const PYTHON_COMMAND =
+  process.env.PYTHON_BIN ||
+  (process.platform === 'win32' ? 'python' : 'python3');
+
+export const GOOGLE_HEALTH_MANAGED_ENABLED = process.env.GOOGLE_HEALTH_MANAGED_ENABLED === 'true';
+
 export const PROVIDERS = Object.freeze({
+  ...(GOOGLE_HEALTH_MANAGED_ENABLED ? { 'personal-google-health': { name: 'Personal Google Health', hosts: ['health.googleapis.com'], group: 'personal-health' } } : {}),
   'wuppertal-environmental': { name: 'Wuppertal - Weather and water stations', hosts: ['hochwasserportal.wupperverband.de', 'fluggs.wupperverband.de', 'www.no2-wuppertal.de', 'opendata.dwd.de'], group: 'environmental' },
   'wuppertal-climate': { name: 'Wuppertal - Climate station', hosts: ['tiles.cismet.de', 'klima.rgeo.de'], group: 'climate' },
   'udsp-aq-mesh': { name: 'Wuppertal - AQ Mesh air stations', hosts: ['api.udsp.wuppertal.de'], group: 'udsp' },
@@ -68,7 +76,12 @@ export async function prepareImport(provider, {
   if (provider === 'udsp-aq-mesh') return prepareAqMesh({ source: settings, fetcher, signal });
   if (provider === 'bicycle') return prepareBicycle({ source: settings, sourceSecret, fetcher, signal, podFetch, targetBase, now });
   if (provider === 'wuppertal-climate') return prepareClimate({ source: settings, sourceSecret, fetcher, signal, podFetch, targetBase, preview, now });
-  const child = spawn('python3', ['-B', fileURLToPath(new URL('./importProviders/runner.py', import.meta.url))], {
+
+
+  const child = spawn(PYTHON_COMMAND, [
+    '-B',
+    fileURLToPath(new URL('./importProviders/runner.py', import.meta.url))
+  ], {
     env: {
       PATH: process.env.PATH,
       LANG: 'C.UTF-8',
@@ -77,6 +90,8 @@ export async function prepareImport(provider, {
     stdio: ['pipe', 'pipe', 'pipe'],
     signal
   });
+
+
   const lines = readline.createInterface({
     input: child.stdout,
     crlfDelay: Infinity
@@ -178,8 +193,16 @@ export async function runImport(row, {
   sourceSecret,
   backupDir,
   signal,
-  fetcher
+  fetcher,
+  authorizationStore,
+  googleClientSecret,
+  googleHealthRunner
 } = {}) {
+  if (row.provider === 'personal-google-health') {
+    if (!GOOGLE_HEALTH_MANAGED_ENABLED) throw Error('Google Health managed imports are disabled.');
+    const runner = googleHealthRunner ?? (await import('./googleHealthManagedAdapter.js')).runGoogleHealthManagedImport;
+    return runner(row, { podFetch, authorizationStore, clientSecret: googleClientSecret, backupDir, signal, fetcher: fetcher ?? fetch });
+  }
   const operations = await prepareImport(row.provider, {
     source: row.source || {},
     podFetch, targetBase: row.targetBase,

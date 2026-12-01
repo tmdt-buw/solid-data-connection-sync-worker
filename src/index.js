@@ -1,5 +1,10 @@
 import { ResourceMoves, registerResourceMoveRoutes, MOVE_BUSY } from './resourceMoves.js';
 import { registerPublicDataRoutes } from './publicDataApi.js';
+import { registerGoogleHealthRoutes } from './googleHealthRoutes.js';
+import { localGoogleOAuthPreviewEnabled, isLocalGoogleOAuthPreviewWrite } from './googleHealthLocalPreview.js';
+import { registerGoogleHealthActivationRoutes } from './googleHealthActivation.js';
+import { registerGoogleHealthProvisioningRoutes } from './googleHealthProvisioning.js';
+import path from 'node:path';
 import { ManagedImports, registerImportRoutes } from './managedImports.js';
 import { StreamStore } from './streamStore.js';
 import { StreamSupervisor } from './streamSupervisor.js';
@@ -49,7 +54,10 @@ resourceMoves.onFinish = () => {
 };
 const { version } = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 
+const localGoogleOAuthPreview = localGoogleOAuthPreviewEnabled();
 const app = express();
+// Only local reverse proxies (such as a localhost HTTPS tunnel) may supply forwarded scheme.
+if (localGoogleOAuthPreview) app.set('trust proxy', 'loopback');
 app.disable("x-powered-by");
 app.use(express.json({ limit: "256kb" }));
 
@@ -65,7 +73,8 @@ registerPublicCacheRoutes(app, publicCacheScheduler, { version, allowedOrigins: 
 registerPublicDataRoutes(app, publicCacheScheduler, { allowedOrigins: config.allowedOrigins });
 app.use(checkOrigin);
 app.use((req, res, next) => {
-  if (config.readOnly && !['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+  if (config.readOnly && !['GET', 'HEAD', 'OPTIONS'].includes(req.method) &&
+      !isLocalGoogleOAuthPreviewWrite(req, localGoogleOAuthPreview)) {
     return res.status(403).json({ error: 'This preview worker only provides public caches.' });
   }
   next();
@@ -119,6 +128,22 @@ app.use("/participants", (req, res, next) => {
   if (req.method !== "GET" && resourceMoves.blocked(req.authenticatedWebId)) return res.status(409).json({ error: MOVE_BUSY });
   next();
 });
+const googleHealthStore = registerGoogleHealthRoutes(app, {
+  dbFile: path.join(path.dirname(config.dbPath), 'google-health-oauth.sqlite'),
+  clientId: process.env.GOOGLE_HEALTH_CLIENT_ID,
+  clientSecret: process.env.GOOGLE_HEALTH_CLIENT_SECRET,
+  redirectUri: process.env.GOOGLE_HEALTH_REDIRECT_URI,
+  readOnly: config.readOnly && !localGoogleOAuthPreview,
+});
+if (!googleHealthStore) {
+  app.get('/participants/google-health/status', (_req, res) => {
+    res.set('Cache-Control', 'no-store').json({ available: false, connected: false, namespace: config.connectionNamespace });
+  });
+}
+imports.authorizationStore = googleHealthStore;
+imports.googleClientSecret = process.env.GOOGLE_HEALTH_CLIENT_SECRET || '';
+registerGoogleHealthActivationRoutes(app, imports);
+registerGoogleHealthProvisioningRoutes(app, imports);
 
 app.post("/participants", (req, res) => {
   const webId = String(req.body?.webId || "").trim();
@@ -199,7 +224,7 @@ app.delete("/participants", async (req, res) => {
   return res.json({ ok: true, webId, enabled: false });
 });
 
-app.listen(config.port, () => {
+app.listen(config.port, process.env.WORKER_HOST || '0.0.0.0', () => {
   console.log(`solid-data-connection-sync-worker listening on ${config.port}`);
   console.log(`sync tick: ${config.syncTickSeconds}s`);
   if (!config.readOnly) {
@@ -215,6 +240,7 @@ app.listen(config.port, () => {
 let shuttingDown=false;
 async function shutdown(){
   if(shuttingDown)return;shuttingDown=true;
+  googleHealthStore?.close();
   scheduler.stop();statisticsScheduler.stop();environmentalScenarioScheduler.stop();publicCacheScheduler.stop();
   for(const timer of registrationSyncTimers.values())clearTimeout(timer);
   await Promise.race([Promise.all([streams.stop(),imports.stop()]),new Promise(resolve=>setTimeout(resolve,7000))]);

@@ -54,10 +54,11 @@ const fields = {
   pegelonline: [...location, locationName, number('radiusKm', 'Radius in kilometres', 40, 1, 200), number('maxStations', 'Maximum stations', 6, 1, 10)],
   uba: [...location, text('city', 'City', 'Wuppertal'), number('radiusKm', 'Radius in kilometres', 0, 0, 100)],
   'dwd-health-alerts': [],
+  'personal-google-health': [],
   'dwd-daily-climate': [...location, text('city', 'City', 'Wuppertal'), number('radiusKm', 'Radius in kilometres', 20, 1, 100), number('maxStations', 'Maximum stations', 5, 1, 10)]
 };
 export function importTemplates() {
-  return Object.entries(PROVIDERS).map(([id, p]) => ({
+  return Object.entries(PROVIDERS).filter(([id]) => id !== 'personal-google-health').map(([id, p]) => ({
     id,
     name: p.name,
     fields: fields[id],

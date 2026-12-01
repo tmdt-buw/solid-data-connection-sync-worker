@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { Session } from '@inrupt/solid-client-authn-node';
 import { config } from './config.js';
 import { openConnectionSecret, sealConnectionSecret } from './connectionSecrets.js';
-import { PROVIDERS, runImport } from './importRunner.js';
+import { PROVIDERS, runImport, GOOGLE_HEALTH_MANAGED_ENABLED } from './importRunner.js';
+import { validateGoogleHealthTarget } from './googleHealthImport.js';
 import { targetUrl } from './importStorage.js';
 import { validateSource } from './importTemplates.js';
 import { ImportEditor, EDITOR_ERRORS } from './importEditor.js';
@@ -41,7 +42,11 @@ export function validateImport(row, namespace = config.connectionNamespace) {
   const pod = owner.origin + owner.pathname.slice(0, marker) + '/';
   targetUrl(row.targetBase, 'validation.json');
   const root = namespace ? pod + 'connections/' + namespace + '/' : pod;
-  if (!row.targetBase.startsWith(root)) throw Error('Import target is outside its Pod namespace.');
+  if (row.credentialSource && (row.provider !== 'personal-google-health' || row.credentialSource !== 'worker-service')) throw Error('Invalid import credential source.');
+  if (row.provider === 'personal-google-health') {
+    validateGoogleHealthTarget(row.ownerWebId, row.targetBase, namespace);
+    if (!GOOGLE_HEALTH_MANAGED_ENABLED || !Array.isArray(row.operators) || row.operators.length) throw Error('Invalid Google Health import authorization.');
+  } else if (!row.targetBase.startsWith(root)) throw Error('Import target is outside its Pod namespace.');
   if (!Array.isArray(row.operators) || row.operators.some(id => typeof id !== 'string' || !id.startsWith('https://'))) throw Error('Invalid import operators.');
   return {
     ...row,
@@ -88,9 +93,9 @@ export class ImportStore {
       ...r
     }) => ({
       ...r,
-      name: r.name || PROVIDERS[r.provider].name,
+      name: r.name || PROVIDERS[r.provider]?.name || r.provider,
       source: validateSource(r.provider, r.source),
-      group: PROVIDERS[r.provider].group
+      group: r.provider === 'personal-google-health' ? 'personal-health' : PROVIDERS[r.provider].group
     }));
   }
   update(id, webId, changes) {
@@ -100,7 +105,8 @@ export class ImportStore {
     if (row.leaseUntil > Date.now()) throw Error('Import is running. Try again after completion.');
     if (Object.keys(changes).some(k => !['enabled', 'schedule'].includes(k)) || typeof changes.enabled !== 'boolean') throw Error('Invalid import settings.');
     if (changes.enabled && !row.activated) throw Error('Import takeover has not been approved.');
-    const schedule = validateSchedule(changes.schedule);
+    if (changes.enabled && row.provider === 'personal-google-health') validateImport(row);
+    const schedule = validateSchedule(changes.schedule ?? row.schedule);
     const state = {
       ...row.state,
       nextRunAt: nextRun(schedule, new Date())
@@ -130,11 +136,17 @@ export class ManagedImports {
   constructor({
     store = new ImportStore(),
     runner = runImport,
-    sessionFactory = () => new Session()
+    sessionFactory = () => new Session(),
+    authorizationStore = null,
+    googleClientSecret = '',
+    googleHealthRunner = null
   } = {}) {
     this.store = store;
     this.runner = runner;
     this.sessionFactory = sessionFactory;
+    this.authorizationStore = authorizationStore;
+    this.googleClientSecret = googleClientSecret;
+    this.googleHealthRunner = googleHealthRunner;
     this.running = null;
     this.timer = null;
     this.stopping = false;
@@ -145,7 +157,7 @@ export class ManagedImports {
   }
   async tick() {
     if (this.running || this.stopping) return;
-    for (const row of this.store.all()) if (row.enabled && row.activated && Date.parse(row.state.nextRunAt || 0) <= Date.now()) {
+    for (const row of this.store.all()) if (row.enabled && row.activated && (row.provider !== 'personal-google-health' || GOOGLE_HEALTH_MANAGED_ENABLED) && Date.parse(row.state.nextRunAt || 0) <= Date.now()) {
       await this.run(row.id, row.ownerWebId);
       break;
     }
@@ -180,19 +192,30 @@ export class ManagedImports {
     let state, session;
     const deadline = setTimeout(() => this.controller.abort(), 20 * 60 * 1000);
     try {
-      const credentials = JSON.parse(openConnectionSecret(row.credentials, row.ownerWebId, 'import-' + row.id));
+      // Google Health alone may use the configured Worker service identity.
+      // All other imports remain strictly bound to their Pod owner's credentials.
+      const serviceHealth = row.provider === 'personal-google-health' && row.credentialSource === 'worker-service';
+      const credentials = serviceHealth
+        ? { issuer: config.workerOidcIssuer, clientId: config.workerClientId, clientSecret: config.workerClientSecret }
+        : JSON.parse(openConnectionSecret(row.credentials, row.ownerWebId, 'import-' + row.id));
+      if (serviceHealth && (!config.workerWebId || !credentials.issuer || !credentials.clientId || !credentials.clientSecret))
+        throw Error('Google Health Worker service is not configured.');
       session = this.sessionFactory();
       await session.login({
         oidcIssuer: credentials.issuer,
         clientId: credentials.clientId,
         clientSecret: credentials.clientSecret
       });
-      if (session.info.webId !== row.ownerWebId) throw Error('Import credential owner differs.');
+      if (serviceHealth ? session.info.webId !== config.workerWebId : session.info.webId !== row.ownerWebId)
+        throw Error('Import credential owner differs.');
       const result = await this.runner(row, {
         podFetch: session.fetch.bind(session),
         sourceSecret: credentials.sourceSecret || '',
         backupDir: path.join(path.dirname(config.dbPath), 'import-backups', row.id, runId),
-        signal: this.controller.signal
+        signal: this.controller.signal,
+        authorizationStore: this.authorizationStore,
+        googleClientSecret: this.googleClientSecret,
+        googleHealthRunner: this.googleHealthRunner
       });
       const finished = new Date().toISOString();
       state = {

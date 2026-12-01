@@ -38,6 +38,37 @@ test('Test imports cannot escape their owner or test namespace', () => {
   }, 'test'));
   for (const bad of ['../x', 'a/../../x', '/x', 'a/%2e%2e/x', 'a%2fb/../x', '//evil.example/x', 'a\\x', 'a%252fb']) assert.throws(() => targetUrl(row.targetBase, bad));
 });
+
+test('existing providers cannot access the health directory', () => {
+  const healthTarget = 'https://pod.example/alice/health/';
+
+  // Existing providers must remain inside their namespace.
+  assert.throws(
+    () => validateImport({
+      ...row,
+      targetBase: healthTarget,
+    }, 'test'),
+    /Import target is outside its Pod namespace/
+  );
+
+  // A similar-looking directory must not bypass validation.
+  assert.throws(
+    () => validateImport({
+      ...row,
+      targetBase: 'https://pod.example/alice/health-backup/',
+    }, 'test'),
+    /Import target is outside its Pod namespace/
+  );
+
+  // The existing allowed namespace must continue to work.
+  assert.doesNotThrow(
+    () => validateImport({
+      ...row,
+      targetBase: 'https://pod.example/alice/connections/test/imports/',
+    }, 'test')
+  );
+});
+
 test('history keeps old records byte-equivalent as objects and only adds new IDs/times', () => {
   const old = [{
     id: '1',
@@ -173,4 +204,33 @@ test('each import closes its Solid session after success and failure', async () 
       assert.equal(store.get(row.id).leaseUntil, 0);
     } finally { store.close(); }
   }
+});
+
+test('Google Health target validation remains isolated', () => {
+  const ownerWebId =
+    'https://pod.example/alice/profile/card#me';
+
+  const healthTarget =
+    'https://pod.example/alice/health/';
+
+  // The unfinished provider must still be rejected.
+  assert.throws(
+    () => validateImport({
+      ...row,
+      provider: 'personal-google-health',
+      ownerWebId,
+      targetBase: healthTarget,
+    }, 'test'),
+    /Invalid import definition/
+  );
+
+  // Existing providers must not gain access to /health/.
+  assert.throws(
+    () => validateImport({
+      ...row,
+      ownerWebId,
+      targetBase: healthTarget,
+    }, 'test'),
+    /Import target is outside its Pod namespace/
+  );
 });

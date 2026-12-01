@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { writeGzipHistory } from './importGzip.js';
+import { mergeHealthTurtleResource } from './healthPodMerge.js';
 const MAX = 128 * 1024 * 1024;
 export const hash = value => createHash('sha256').update(value).digest('hex');
 export async function ensureImportBase(fetcher, base, ownerWebId, signal) {
@@ -110,6 +111,7 @@ export async function writeImportResource(fetcher, base, operation, backupDir, s
   });
   for (let attempt = 0; attempt < 3; attempt++) {
     const prior = await call(url);
+    if (prior.status === 404 && operation.op === 'merge-health-turtle') throw Error('The authorized interval file is missing.');
     if (!prior.ok && prior.status !== 404) throw Error(`Pod read returned HTTP ${prior.status}.`);
     const before = prior.ok ? await boundedRead(prior) : null,
       etag = prior.headers.get('etag');
@@ -117,6 +119,9 @@ export async function writeImportResource(fetcher, base, operation, backupDir, s
     if (prior.ok && (!etag || etag.startsWith('W/'))) throw Error('Pod did not supply a strong ETag.');
     let body = operation.data,
       added = operation.addedRecords || 0;
+    if (operation.op === 'merge-health-turtle') {
+      body = mergeHealthTurtleResource(before === null ? null : before.toString('utf8'), operation);
+    }
     if (operation.op === 'append') {
       const result = mergeHistory(before ? JSON.parse(before) : [], operation.rows, operation.timestampFields, operation.keyFields, { allowHistorical: operation.allowHistorical === true });
       added = result.added;
@@ -147,7 +152,7 @@ export async function writeImportResource(fetcher, base, operation, backupDir, s
         sha256: before ? hash(before) : null,
         after: hash(body)
       };
-    if (before) await fs.writeFile(path.join(backupDir, id + '.before'), before, {
+    if (before && operation.op !== 'merge-health-turtle') await fs.writeFile(path.join(backupDir, id + '.before'), before, {
       mode: 0o600,
       flag: 'wx'
     }).catch(e => {
