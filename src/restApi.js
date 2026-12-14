@@ -122,7 +122,7 @@ export async function requestPage(url, init, fetcher, followRedirects) {
 }
 export function buildRequestHeaders(connection, options) {
   const first = new URL(connection.endpoint || connection.url);
-  if (connection.authType && connection.authType !== "none" && first.protocol !== "https:") throw new Error("Authenticated sources require HTTPS.");
+  if (connection.authType && connection.authType !== "none" && first.protocol !== "https:" && !(first.protocol === "wss:" && options.format === "websocket-json")) throw new Error("Authenticated sources require HTTPS.");
   const headers = new Headers({ Accept: "*/*", ...(connection.headers || {}) });
   for (const name of ["cookie", "proxy-authorization", "authorization"]) if (headers.has(name)) throw new Error("Use the authentication fields for credentials.");
   const secret = String(connection.authSecret || "");

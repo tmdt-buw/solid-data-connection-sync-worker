@@ -18,6 +18,14 @@ export class StreamParser {
   }
   push(chunk) {
     const bytes = Buffer.from(chunk);
+    if (this.format === 'websocket-json') {
+      // The WebSocket transport supplies one complete message per read. Keep its
+      // original number precision and whitespace inside an RFC 7464 record.
+      if (bytes.length + 2 > this.limit) throw new Error('Stream record exceeds 1 MiB.');
+      try { JSON.parse(utf8(bytes)); }
+      catch { throw new Error('WebSocket requires JSON text messages.'); }
+      return [{ raw: Buffer.concat([Buffer.from([0x1e]), bytes, Buffer.from([10])]), events: 1 }];
+    }
     if (this.format === 'raw') return bytes.length ? [{
       raw: bytes,
       events: 0

@@ -1,4 +1,4 @@
-import { SECRET_PREFIX, openConnectionSecret } from "./connectionSecrets.js";
+import { SECRET_PREFIX, openSourceSecret } from "./connectionSecrets.js";
 import crypto from "node:crypto";
 
 const algorithm = "aes-256-gcm";
@@ -53,9 +53,9 @@ export function decryptFromDatabase(value, secret) {
 const deriveDemoKey = (webId, name) =>
   `${webId || ""}|${name || "solid-dataspace"}|solid-dataspace-manager-demo`;
 
-export function decryptManagerSecret(encryptedSecret, webId, name) {
+export function decryptManagerSecret(encryptedSecret, webId, name, endpoint) {
   if (!encryptedSecret) return "";
-  if (encryptedSecret.startsWith(SECRET_PREFIX)) return openConnectionSecret(encryptedSecret, webId, name);
+  if (encryptedSecret.startsWith(SECRET_PREFIX)) return openSourceSecret(encryptedSecret, webId, name, endpoint);
   const encoded = encryptedSecret.replace(/^demo-xor-v1:/, "");
   const encryptedBytes = Buffer.from(encoded, "base64");
   const keyBytes = Buffer.from(deriveDemoKey(webId, name), "utf8");

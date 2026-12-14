@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { openWebSocket } from './webSocketTransport.js';
 import https from 'node:https';
 import { Readable } from 'node:stream';
 import { createGunzip, createInflate, createBrotliDecompress } from 'node:zlib';
@@ -89,6 +90,9 @@ export async function openStream(connection, {
 } = {}) {
   const options = streamOptions(connection, defaultInterval);
   const headers = buildRequestHeaders(connection, options);
+  if (options.format === 'websocket-json') {
+    return openWebSocket(connection.endpoint || connection.url, headers, options, signal);
+  }
   const accept = {
     sse: 'text/event-stream',
     ndjson: 'application/x-ndjson',

@@ -31,6 +31,15 @@ export async function previewStream(connection, {
       const item = await reader.read();
       if (item.done) break;
       const remaining = 65536 - bytes;
+      if (opened.options.format === 'websocket-json' && item.value.byteLength > remaining) {
+        // Parse the complete message. Only the displayed portion is truncated.
+        const [frame] = parser.push(item.value);
+        frames.push(frame.raw.subarray(0, remaining));
+        bytes += remaining;
+        events += frame.events;
+        limited = true;
+        break;
+      }
       const chunk = Buffer.from(item.value).subarray(0, remaining);
       bytes += chunk.length;
       for (const frame of parser.push(chunk)) {

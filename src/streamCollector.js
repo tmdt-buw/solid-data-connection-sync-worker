@@ -183,7 +183,7 @@ export class StreamCollector {
         } catch (error) {
           if (!this.stopping) {
             const message = error?.message || '';
-            const safe = /^(Stream source returned HTTP \d+\.|Stream (idle timeout|connection timed out|record exceeds 1 MiB|event ID exceeds 4096 bytes|rate limit exceeded)\.|SSE requires text\/event-stream\.|Invalid NDJSON stream record\.|Invalid or incomplete JSON sequence record\.|JSON sequence records must start with a record separator\.)$/.test(message);
+            const safe = /^(Stream source returned HTTP \d+\.|Stream (idle timeout|connection timed out|record exceeds 1 MiB|event ID exceeds 4096 bytes|rate limit exceeded)\.|WebSocket requires JSON text messages\.|WebSocket streams require a wss:\/\/ URL\.|WebSocket streams use GET\.|SSE requires text\/event-stream\.|Invalid NDJSON stream record\.|Invalid or incomplete JSON sequence record\.|JSON sequence records must start with a record separator\.)$/.test(message);
             this.store.set(this.key, {
               status: this.storageFailed ? 'storage-error' : 'reconnecting',
               lastError: this.storageFailed ? 'Stream segment is pending. Check Pod access; received data is retained.' : safe ? message : 'Stream interrupted. Retrying; check source and credentials.',

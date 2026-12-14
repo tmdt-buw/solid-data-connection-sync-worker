@@ -234,3 +234,23 @@ test('Google Health target validation remains isolated', () => {
     /Import target is outside its Pod namespace/
   );
 });
+
+test('a blocked owner or outstanding lease does not starve other due imports', async () => {
+  const due = ['blocked', 'leased', 'raced', 'ready'].map(id => ({
+    ...row, id, ownerWebId: `https://pod.example/${id}/profile/card#me`,
+    enabled: true, activated: true,
+    targetBase: `https://pod.example/${id}/public/`,
+    leaseUntil: id === 'leased' ? Date.now() + 60000 : 0,
+    state: { nextRunAt: '2000-01-01' }
+  }));
+  const claimed = [], executed = [];
+  const scheduler = new ManagedImports({ store: {
+    all: () => due, get: id => due.find(item => item.id === id), allowed: () => true,
+    claim: id => { claimed.push(id); return id !== 'raced'; },
+  } });
+  scheduler.resourceMoves = { blocked: owner => owner === due[0].ownerWebId };
+  scheduler.execute = async item => { executed.push(item.id); return { status: 'success' }; };
+  await scheduler.tick();
+  assert.deepEqual(claimed, ['raced', 'ready']);
+  assert.deepEqual(executed, ['ready']);
+});

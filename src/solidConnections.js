@@ -448,7 +448,7 @@ const customConnectionFromThing = (connectionThing, webId, documentUrl) => {
         ? decryptManagerSecret(
             encryptedAuthSecret,
             webId,
-            `${CUSTOM_SECRET_PREFIX}-${id}`
+            `${CUSTOM_SECRET_PREFIX}-${id}`, endpoint
           )
         : "",
     authHeader: getStringNoLocale(connectionThing, SDM_CONNECTION_AUTH_HEADER) || "",

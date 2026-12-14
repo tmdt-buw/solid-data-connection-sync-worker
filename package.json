@@ -1,6 +1,6 @@
 {
   "name": "solid-data-connection-sync-worker",
-  "version": "0.1.35",
+  "version": "0.1.36",
   "private": true,
   "type": "module",
   "license": "Apache-2.0",
@@ -19,7 +19,8 @@
     "@inrupt/solid-client-authn-node": "5.0.3",
     "better-sqlite3": "^11.8.1",
     "express": "^4.21.2",
-    "n3": "^1.26.0"
+    "n3": "^1.26.0",
+    "ws": "8.23.0"
   },
   "engines": {
     "node": "^22.0.0 || ^24.0.0"

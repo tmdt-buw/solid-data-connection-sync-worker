@@ -158,12 +158,13 @@ export class ManagedImports {
   async tick() {
     if (this.running || this.stopping) return;
     for (const row of this.store.all()) if (row.enabled && row.activated && (row.provider !== 'personal-google-health' || GOOGLE_HEALTH_MANAGED_ENABLED) && Date.parse(row.state.nextRunAt || 0) <= Date.now()) {
-      await this.run(row.id, row.ownerWebId);
-      break;
+      if (row.leaseUntil > Date.now()) continue;
+      const completed = await this.run(row.id, row.ownerWebId, { scheduled: true });
+      if (completed) break;
     }
   }
   async run(id, actor, {
-    allowPaused = false
+    allowPaused = false, scheduled = false
   } = {}) {
     if (this.running || this.stopping) throw Error('Another import is running.');
     const row = this.store.get(id);
@@ -172,7 +173,10 @@ export class ManagedImports {
     validateImport(row);
     if (!row.activated || !row.enabled && !allowPaused) throw Error('Import is paused.');
     const runId = new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomUUID();
-    if (!this.store.claim(id, runId)) throw Error('Import is already running.');
+    if (!this.store.claim(id, runId)) {
+      if (scheduled) return;
+      throw Error('Import is already running.');
+    }
     this.controller = new AbortController();
     this.running = this.execute(row, runId).finally(() => {
       this.running = null;
